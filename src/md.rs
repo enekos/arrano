@@ -32,7 +32,9 @@ fn seg_style(base: Style, seg: Seg) -> Style {
 }
 
 fn starts_with_at(chars: &[char], i: usize, pat: &str) -> bool {
-    pat.chars().enumerate().all(|(k, pc)| chars.get(i + k) == Some(&pc))
+    pat.chars()
+        .enumerate()
+        .all(|(k, pc)| chars.get(i + k) == Some(&pc))
 }
 
 /// Parse a `[text](url)` / `![alt](url)` starting at `i` (at '[' or '!').
@@ -51,7 +53,11 @@ fn parse_link(chars: &[char], i: usize) -> Option<(String, usize)> {
     let text: String = chars[open + 1..close].iter().collect();
     let url: String = chars[close + 2..end].iter().collect();
     let display = if image {
-        if text.is_empty() { "⧉".to_string() } else { format!("⧉ {text}") }
+        if text.is_empty() {
+            "⧉".to_string()
+        } else {
+            format!("⧉ {text}")
+        }
     } else if text.trim().is_empty() {
         url
     } else {
@@ -100,7 +106,8 @@ fn parse_inline(s: &str) -> Vec<(String, Seg)> {
             }
             strike = !strike;
             i += 2;
-        } else if !code && (chars[i] == '[' || (chars[i] == '!' && chars.get(i + 1) == Some(&'['))) {
+        } else if !code && (chars[i] == '[' || (chars[i] == '!' && chars.get(i + 1) == Some(&'[')))
+        {
             if let Some((display, consumed)) = parse_link(&chars, i) {
                 if !cur.is_empty() {
                     segs.push((std::mem::take(&mut cur), st));
@@ -203,7 +210,11 @@ fn is_table_separator(s: &str) -> bool {
 
 /// Render one table row: dim pipes, inline-styled cells, no wrapping.
 fn table_row(s: &str, header: bool) -> Line<'static> {
-    let base = if header { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() };
+    let base = if header {
+        Style::new().add_modifier(Modifier::BOLD)
+    } else {
+        Style::new()
+    };
     let pipe = Style::new().fg(Color::DarkGray);
     let mut spans: Vec<Span> = Vec::new();
     for (i, cell) in s.split('|').enumerate() {
@@ -293,7 +304,10 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
             if is_table_separator(stripped) {
                 continue; // header underline row — the header itself is bolded
             }
-            let header = src.get(idx + 1).map(|n| is_table_separator(n)).unwrap_or(false);
+            let header = src
+                .get(idx + 1)
+                .map(|n| is_table_separator(n))
+                .unwrap_or(false);
             out.push(table_row(stripped, header));
             continue;
         }
@@ -325,7 +339,9 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
         // quote
         if let Some(rest) = stripped.strip_prefix('>') {
             let content = rest.trim_start();
-            let base = Style::new().fg(Color::DarkGray).add_modifier(Modifier::ITALIC);
+            let base = Style::new()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::ITALIC);
             out.extend(wrap_segs(
                 parse_inline(content),
                 width,
@@ -386,7 +402,13 @@ pub fn render(text: &str, width: usize) -> Vec<Line<'static>> {
         }
 
         // plain paragraph line
-        out.extend(wrap_segs(parse_inline(line), width, vec![], 0, Style::new()));
+        out.extend(wrap_segs(
+            parse_inline(line),
+            width,
+            vec![],
+            0,
+            Style::new(),
+        ));
     }
     if in_fence {
         out.push(Line::from(Span::styled("╰", fence_border)));
@@ -496,11 +518,57 @@ fn linear_bot_compact(body: &str) -> Option<String> {
 /// HTML element names that are safe to strip when unconverted — anything
 /// else in angle brackets (e.g. `Vec<String>` in prose) is left alone.
 const STRIP_TAGS: &[&str] = &[
-    "div", "span", "p", "details", "summary", "table", "thead", "tbody", "tfoot", "tr", "td",
-    "th", "ul", "ol", "li", "a", "img", "picture", "source", "video", "sup", "sub", "br", "hr",
-    "center", "font", "section", "article", "u", "small", "big", "em", "i", "b", "strong",
-    "code", "pre", "blockquote", "kbd", "tt", "input", "dl", "dt", "dd", "g-emoji", "del",
-    "ins", "mark", "abbr", "figure", "figcaption",
+    "div",
+    "span",
+    "p",
+    "details",
+    "summary",
+    "table",
+    "thead",
+    "tbody",
+    "tfoot",
+    "tr",
+    "td",
+    "th",
+    "ul",
+    "ol",
+    "li",
+    "a",
+    "img",
+    "picture",
+    "source",
+    "video",
+    "sup",
+    "sub",
+    "br",
+    "hr",
+    "center",
+    "font",
+    "section",
+    "article",
+    "u",
+    "small",
+    "big",
+    "em",
+    "i",
+    "b",
+    "strong",
+    "code",
+    "pre",
+    "blockquote",
+    "kbd",
+    "tt",
+    "input",
+    "dl",
+    "dt",
+    "dd",
+    "g-emoji",
+    "del",
+    "ins",
+    "mark",
+    "abbr",
+    "figure",
+    "figcaption",
 ];
 
 fn is_strippable_tag(inner: &str) -> bool {
@@ -542,17 +610,35 @@ fn html_fragment_to_md(s: &str) -> String {
     }
     let mut t = s.to_string();
     for (a, b) in [
-        ("<b>", "**"), ("</b>", "**"), ("<strong>", "**"), ("</strong>", "**"),
-        ("<code>", "`"), ("</code>", "`"), ("<tt>", "`"), ("</tt>", "`"),
-        ("<kbd>", "`"), ("</kbd>", "`"),
-        ("<pre>", "\n```\n"), ("</pre>", "\n```\n"),
-        ("<summary>", "**"), ("</summary>", "**\n"),
-        ("<li>", "\n- "), ("</li>", ""),
-        ("<blockquote>", "\n> "), ("</blockquote>", "\n"),
-        ("<hr>", "\n---\n"), ("<hr/>", "\n---\n"), ("<hr />", "\n---\n"),
-        ("<tr>", "\n| "), ("</td>", " | "), ("</th>", " | "),
-        ("<p>", "\n"), ("</p>", "\n"),
-        ("<br>", "\n"), ("<br/>", "\n"), ("<br />", "\n"),
+        ("<b>", "**"),
+        ("</b>", "**"),
+        ("<strong>", "**"),
+        ("</strong>", "**"),
+        ("<code>", "`"),
+        ("</code>", "`"),
+        ("<tt>", "`"),
+        ("</tt>", "`"),
+        ("<kbd>", "`"),
+        ("</kbd>", "`"),
+        ("<pre>", "\n```\n"),
+        ("</pre>", "\n```\n"),
+        ("<summary>", "**"),
+        ("</summary>", "**\n"),
+        ("<li>", "\n- "),
+        ("</li>", ""),
+        ("<blockquote>", "\n> "),
+        ("</blockquote>", "\n"),
+        ("<hr>", "\n---\n"),
+        ("<hr/>", "\n---\n"),
+        ("<hr />", "\n---\n"),
+        ("<tr>", "\n| "),
+        ("</td>", " | "),
+        ("</th>", " | "),
+        ("<p>", "\n"),
+        ("</p>", "\n"),
+        ("<br>", "\n"),
+        ("<br/>", "\n"),
+        ("<br />", "\n"),
     ] {
         if t.contains(a) {
             t = t.replace(a, b);
@@ -564,8 +650,15 @@ fn html_fragment_to_md(s: &str) -> String {
     }
     t = strip_known_tags(&t);
     for (a, b) in [
-        ("&lt;", "<"), ("&gt;", ">"), ("&quot;", "\""), ("&#39;", "'"), ("&apos;", "'"),
-        ("&nbsp;", " "), ("&hellip;", "…"), ("&mdash;", "—"), ("&ndash;", "–"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&apos;", "'"),
+        ("&nbsp;", " "),
+        ("&hellip;", "…"),
+        ("&mdash;", "—"),
+        ("&ndash;", "–"),
         // decode last so `&amp;lt;` becomes `&lt;` (literal), not `<`
         ("&amp;", "&"),
     ] {
@@ -674,7 +767,11 @@ pub fn extract_links(text: &str) -> Vec<(String, String)> {
                     if let Some(end) = (close + 2..chars.len()).find(|&k| chars[k] == ')') {
                         let label: String = chars[open + 1..close].iter().collect();
                         let url: String = chars[close + 2..end].iter().collect();
-                        let label = if label.trim().is_empty() { url.clone() } else { label };
+                        let label = if label.trim().is_empty() {
+                            url.clone()
+                        } else {
+                            label
+                        };
                         push(label, url);
                         i = end + 1;
                         continue;
@@ -720,7 +817,12 @@ mod tests {
     fn flat(lines: &[Line]) -> Vec<String> {
         lines
             .iter()
-            .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect::<String>())
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
             .collect()
     }
 
@@ -740,14 +842,21 @@ mod tests {
         let lines = render("- one two three four five six seven", 16);
         let f = flat(&lines);
         assert!(f[0].starts_with("• one"));
-        assert!(f[1].starts_with("  "), "continuation should hang: {:?}", f[1]);
+        assert!(
+            f[1].starts_with("  "),
+            "continuation should hang: {:?}",
+            f[1]
+        );
         let b = flat(&render("**hi** there", 40));
         assert_eq!(b[0], "hi there");
     }
 
     #[test]
     fn links_images_and_strike() {
-        let f = flat(&render("see [the docs](https://x.io/d) and ~~old~~ new", 60));
+        let f = flat(&render(
+            "see [the docs](https://x.io/d) and ~~old~~ new",
+            60,
+        ));
         assert_eq!(f[0], "see the docs and old new");
         let f = flat(&render("![screenshot](https://x.io/i.png) attached", 60));
         assert_eq!(f[0], "⧉ screenshot attached");
@@ -794,7 +903,10 @@ mod tests {
         assert!(c.contains("**▲ medium severity**"));
         assert!(c.contains("real description text"));
         assert!(c.contains("↳ `server/modules/UseCase.ts:322-341`"));
-        assert!(!c.contains("cursor.com"), "buttons/footer must be gone: {c}");
+        assert!(
+            !c.contains("cursor.com"),
+            "buttons/footer must be gone: {c}"
+        );
         assert!(!c.contains("<!--"));
         assert!(!c.contains("<div"));
     }
@@ -838,7 +950,10 @@ mod tests {
             links,
             vec![
                 ("docs".to_string(), "https://x.io/d".to_string()),
-                ("https://y.io/raw".to_string(), "https://y.io/raw".to_string()),
+                (
+                    "https://y.io/raw".to_string(),
+                    "https://y.io/raw".to_string()
+                ),
             ]
         );
     }

@@ -32,17 +32,24 @@ fn context_note(ctx: &ReviewCtx) -> &'static str {
     }
 }
 
-fn build_prompt(
-    repo: &str,
-    number: u64,
-    title: &str,
-    body: &str,
-    base: &str,
-    head: &str,
-    diff: &str,
-    ctx: &ReviewCtx,
-) -> String {
-    let mut d = diff.to_string();
+pub struct ReviewRequest {
+    pub repo: String,
+    pub number: u64,
+    pub title: String,
+    pub body: String,
+    pub base: String,
+    pub head: String,
+    pub diff: String,
+}
+
+fn build_prompt(request: &ReviewRequest, ctx: &ReviewCtx) -> String {
+    let repo = request.repo.as_str();
+    let number = request.number;
+    let title = request.title.as_str();
+    let body = request.body.as_str();
+    let base = request.base.as_str();
+    let head = request.head.as_str();
+    let mut d = request.diff.to_string();
     if d.len() > MAX_DIFF_CHARS {
         let mut cut = MAX_DIFF_CHARS;
         while !d.is_char_boundary(cut) {
@@ -66,19 +73,26 @@ fn build_prompt(
     )
 }
 
-pub fn spawn_review(
-    tx: Sender<AppEvent>,
-    repo: String,
-    number: u64,
-    title: String,
-    body: String,
-    base: String,
-    head: String,
-    diff: String,
-    ctx: ReviewCtx,
-) {
+fn build_ci_prompt(repo: &str, number: u64, check: &str, log: &str) -> String {
+    let mut log = log.to_string();
+    if log.len() > MAX_DIFF_CHARS {
+        let mut cut = MAX_DIFF_CHARS;
+        while !log.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        log.truncate(cut);
+        log.push_str("\n\n[log truncated — analyze what is shown]");
+    }
+    format!(
+        "You are diagnosing a failed CI check for GitHub pull request {repo}#{number}. Do not use any tools.\n\
+         Give a concise diagnosis: the most likely root cause, the exact log evidence, and the smallest concrete fix. \
+         Distinguish certain failures from guesses. If the log shows an infrastructure or transient failure rather than a code defect, say so.\n\n\
+         Check: {check}\n\nLog:\n{log}"
+    )
+}
+
+fn spawn_prompt(tx: Sender<AppEvent>, repo: String, number: u64, prompt: String, ctx: ReviewCtx) {
     thread::spawn(move || {
-        let prompt = build_prompt(&repo, number, &title, &body, &base, &head, &diff, &ctx);
         let mut cmd = Command::new("claude");
         cmd.arg("-p");
         match &ctx {
@@ -137,4 +151,34 @@ pub fn spawn_review(
         };
         let _ = tx.send(AppEvent::ClaudeDone(repo, number, result));
     });
+}
+
+pub fn spawn_review(tx: Sender<AppEvent>, request: ReviewRequest, ctx: ReviewCtx) {
+    let prompt = build_prompt(&request, &ctx);
+    spawn_prompt(tx, request.repo.clone(), request.number, prompt, ctx);
+}
+
+pub fn spawn_ci_analysis(
+    tx: Sender<AppEvent>,
+    repo: String,
+    number: u64,
+    check: String,
+    log: String,
+) {
+    let prompt = build_ci_prompt(&repo, number, &check, &log);
+    spawn_prompt(tx, repo, number, prompt, ReviewCtx::None);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ci_prompt_bounds_and_identifies_the_check() {
+        let prompt = build_ci_prompt("o/r", 7, "test", &"é".repeat(MAX_DIFF_CHARS));
+        assert!(prompt.contains("o/r#7"));
+        assert!(prompt.contains("Check: test"));
+        assert!(prompt.contains("[log truncated"));
+        assert!(prompt.len() < MAX_DIFF_CHARS + 2_000);
+    }
 }

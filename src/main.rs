@@ -1,11 +1,14 @@
 mod app;
 mod claude;
+mod clipboard;
 mod gh;
 mod linear;
 mod llm;
 mod md;
 mod model;
+mod notify;
 mod repo;
+mod suggestion;
 mod syntax;
 mod ui;
 
@@ -82,6 +85,7 @@ fn main() -> Result<()> {
             }
             app.poll_debounce();
             app.poll_auto_refresh();
+            app.poll_watched_runs();
             app.expire_toasts();
             app.tick_anim();
             terminal.draw(|f| {
@@ -100,12 +104,8 @@ fn main() -> Result<()> {
                 match event::read()? {
                     Event::Key(k) if k.kind == KeyEventKind::Press => app.on_key(k),
                     Event::Mouse(m) => match m.kind {
-                        MouseEventKind::ScrollDown => {
-                            app.on_mouse_scroll(true, m.column, m.row)
-                        }
-                        MouseEventKind::ScrollUp => {
-                            app.on_mouse_scroll(false, m.column, m.row)
-                        }
+                        MouseEventKind::ScrollDown => app.on_mouse_scroll(true, m.column, m.row),
+                        MouseEventKind::ScrollUp => app.on_mouse_scroll(false, m.column, m.row),
                         _ => {}
                     },
                     _ => {}

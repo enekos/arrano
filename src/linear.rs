@@ -10,7 +10,9 @@ use crate::model::Comment;
 
 #[derive(Clone, Debug)]
 pub struct LinearIssue {
+    pub id: String,
     pub identifier: String,
+    pub team_id: String,
     pub title: String,
     pub url: String,
     pub priority: i64,
@@ -29,10 +31,26 @@ pub struct LinearIssue {
     pub comments: Vec<Comment>,
 }
 
-const ISSUE_FIELDS: &str = "identifier title url priority priorityLabel estimate dueDate updatedAt \
-state { name color type } assignee { displayName } labels(first: 10) { nodes { name color } } \
-project { name } cycle { number name } description \
-comments(first: 25) { nodes { body createdAt user { displayName } } }";
+const ISSUE_FIELDS: &str =
+    "id identifier title url priority priorityLabel estimate dueDate updatedAt \
+ state { name color type } team { id key } assignee { displayName } \
+ labels(first: 10) { nodes { name color } } project { name } cycle { number name } description \
+ comments(first: 25) { nodes { body createdAt user { displayName } } }";
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkflowState {
+    pub id: String,
+    pub name: String,
+    pub state_type: String,
+    pub color: String,
+    pub position: f64,
+}
+
+#[derive(Clone, Debug)]
+pub struct ReviewTransition {
+    pub issue: LinearIssue,
+    pub target: WorkflowState,
+}
 
 fn api(query: &str) -> Result<Value, String> {
     let body = serde_json::json!({ "query": query }).to_string();
@@ -55,7 +73,12 @@ fn api(query: &str) -> Result<Value, String> {
             .stderr(Stdio::piped())
             .spawn()
             .map_err(|e| format!("failed to spawn curl: {e}"))?;
-        child.stdin.take().unwrap().write_all(body.as_bytes()).map_err(|e| e.to_string())?;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(body.as_bytes())
+            .map_err(|e| e.to_string())?;
         let out = child.wait_with_output().map_err(|e| e.to_string())?;
         if !out.status.success() {
             return Err("linear api unreachable (curl failed)".into());
@@ -87,14 +110,21 @@ fn api(query: &str) -> Result<Value, String> {
 }
 
 fn s(v: &Value, ptr: &str) -> String {
-    v.pointer(ptr).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    v.pointer(ptr)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn parse_issue(n: &Value) -> LinearIssue {
     let labels = n
         .pointer("/labels/nodes")
         .and_then(|x| x.as_array())
-        .map(|arr| arr.iter().map(|l| (s(l, "/name"), s(l, "/color"))).collect())
+        .map(|arr| {
+            arr.iter()
+                .map(|l| (s(l, "/name"), s(l, "/color")))
+                .collect()
+        })
         .unwrap_or_default();
     let comments = n
         .pointer("/comments/nodes")
@@ -121,7 +151,9 @@ fn parse_issue(n: &Value) -> LinearIssue {
         _ => String::new(),
     };
     LinearIssue {
+        id: s(n, "/id"),
         identifier: s(n, "/identifier"),
+        team_id: s(n, "/team/id"),
         title: s(n, "/title"),
         url: s(n, "/url"),
         priority: n.pointer("/priority").and_then(|x| x.as_i64()).unwrap_or(0),
@@ -199,6 +231,74 @@ pub fn issue_by_identifier(ident: &str) -> Result<LinearIssue, String> {
         .ok_or_else(|| format!("{ident} not found in Linear"))
 }
 
+fn parse_workflow_state(n: &Value) -> WorkflowState {
+    WorkflowState {
+        id: s(n, "/id"),
+        name: s(n, "/name"),
+        state_type: s(n, "/type"),
+        color: s(n, "/color"),
+        position: n
+            .pointer("/position")
+            .and_then(|x| x.as_f64())
+            .unwrap_or(0.0),
+    }
+}
+
+pub fn workflow_states(team_id: &str) -> Result<Vec<WorkflowState>, String> {
+    let team = serde_json::to_string(team_id).map_err(|e| e.to_string())?;
+    let q = format!(
+        "query {{ team(id: {team}) {{ states {{ nodes {{ id name type color position }} }} }} }}"
+    );
+    let v = api(&q)?;
+    let mut states: Vec<WorkflowState> = v
+        .pointer("/data/team/states/nodes")
+        .and_then(|x| x.as_array())
+        .map(|arr| arr.iter().map(parse_workflow_state).collect())
+        .unwrap_or_default();
+    states.sort_by(|a, b| a.position.total_cmp(&b.position));
+    Ok(states)
+}
+
+pub fn update_issue_state(issue_id: &str, state_id: &str) -> Result<String, String> {
+    let issue = serde_json::to_string(issue_id).map_err(|e| e.to_string())?;
+    let state = serde_json::to_string(state_id).map_err(|e| e.to_string())?;
+    let q = format!(
+        "mutation {{ issueUpdate(id: {issue}, input: {{ stateId: {state} }}) {{ success }} }}"
+    );
+    let v = api(&q)?;
+    if v.pointer("/data/issueUpdate/success")
+        .and_then(|x| x.as_bool())
+        == Some(true)
+    {
+        Ok("Linear issue updated".into())
+    } else {
+        Err("Linear rejected the state update".into())
+    }
+}
+
+fn review_state(states: &[WorkflowState]) -> Option<WorkflowState> {
+    states
+        .iter()
+        .find(|s| s.name.eq_ignore_ascii_case("in review"))
+        .or_else(|| {
+            states
+                .iter()
+                .find(|s| s.name.to_lowercase().contains("review") && s.state_type == "started")
+        })
+        .cloned()
+}
+
+pub fn review_transition(ident: &str) -> Result<Option<ReviewTransition>, String> {
+    let issue = issue_by_identifier(ident)?;
+    if issue.state.to_lowercase().contains("review")
+        || matches!(issue.state_type.as_str(), "completed" | "canceled")
+    {
+        return Ok(None);
+    }
+    let states = workflow_states(&issue.team_id)?;
+    Ok(review_state(&states).map(|target| ReviewTransition { issue, target }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -212,8 +312,9 @@ mod tests {
     #[test]
     fn parses_issue_shape() {
         let n: Value = serde_json::from_str(
-            r##"{"identifier":"ABC-1","title":"t","url":"u","priority":2,
+            r##"{"id":"issue-id","identifier":"ABC-1","title":"t","url":"u","priority":2,
                 "priorityLabel":"High","estimate":3,"dueDate":"2026-08-20",
+                "team":{"id":"team-id","key":"ABC"},
                 "updatedAt":"2026-08-14T00:00:00Z",
                 "state":{"name":"In Progress","color":"#f2c94c","type":"started"},
                 "assignee":{"displayName":"Alice"},
@@ -225,9 +326,33 @@ mod tests {
         .unwrap();
         let i = parse_issue(&n);
         assert_eq!(i.identifier, "ABC-1");
+        assert_eq!(i.id, "issue-id");
+        assert_eq!(i.team_id, "team-id");
         assert_eq!(i.estimate, Some(3.0));
         assert_eq!(i.cycle, "29");
         assert_eq!(i.labels[0].0, "Data");
         assert_eq!(i.comments[0].author, "K");
+    }
+
+    #[test]
+    fn prefers_the_teams_in_review_state() {
+        let states = vec![
+            WorkflowState {
+                id: "progress".into(),
+                name: "In Progress".into(),
+                state_type: "started".into(),
+                color: String::new(),
+                position: 1.0,
+            },
+            WorkflowState {
+                id: "review".into(),
+                name: "In Review".into(),
+                state_type: "started".into(),
+                color: String::new(),
+                position: 2.0,
+            },
+        ];
+        assert_eq!(review_state(&states).map(|s| s.id), Some("review".into()));
+        assert!(review_state(&states[..1]).is_none());
     }
 }

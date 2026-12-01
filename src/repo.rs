@@ -62,13 +62,18 @@ fn checkouts(repo_path: &Path) -> Vec<(PathBuf, String)> {
 /// Any existing checkout (main or worktree) that has `branch` checked out.
 pub fn branch_checkout(repo: &str, branch: &str) -> Option<PathBuf> {
     let rp = local_repo_path(repo)?;
-    checkouts(&rp).into_iter().find(|(_, b)| b == branch).map(|(p, _)| p)
+    checkouts(&rp)
+        .into_iter()
+        .find(|(_, b)| b == branch)
+        .map(|(p, _)| p)
 }
 
 fn worktree_target(repo_path: &Path, branch: &str) -> PathBuf {
-    let name = repo_path.file_name().and_then(|n| n.to_str()).unwrap_or("repo");
-    let base = std::env::var("ARRANO_WORKTREE_DIR")
-        .or_else(|_| std::env::var("ZZ_WORKTREE_DIR"));
+    let name = repo_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("repo");
+    let base = std::env::var("ARRANO_WORKTREE_DIR").or_else(|_| std::env::var("ZZ_WORKTREE_DIR"));
     if let Ok(base) = base {
         return PathBuf::from(base).join(name).join(slug(branch));
     }
@@ -79,20 +84,25 @@ fn worktree_target(repo_path: &Path, branch: &str) -> PathBuf {
 /// Get (or create) a checkout of the PR's branch. Reuses any existing
 /// checkout on that branch; otherwise fetches and adds a worktree.
 pub fn ensure_worktree(repo: &str, branch: &str) -> Result<PathBuf, String> {
-    let rp = local_repo_path(repo)
-        .ok_or_else(|| format!("no local checkout found for {repo}"))?;
-    if let Some(p) = checkouts(&rp).into_iter().find(|(_, b)| b == branch).map(|(p, _)| p) {
+    let rp = local_repo_path(repo).ok_or_else(|| format!("no local checkout found for {repo}"))?;
+    if let Some(p) = checkouts(&rp)
+        .into_iter()
+        .find(|(_, b)| b == branch)
+        .map(|(p, _)| p)
+    {
         return Ok(p);
     }
-    git(&rp, &["fetch", "origin", branch])
-        .map_err(|e| format!("fetch origin {branch}: {e}"))?;
+    git(&rp, &["fetch", "origin", branch]).map_err(|e| format!("fetch origin {branch}: {e}"))?;
     let wt = worktree_target(&rp, branch);
     if let Some(parent) = wt.parent() {
         std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let wt_str = wt.to_string_lossy().to_string();
-    let local_exists =
-        git(&rp, &["rev-parse", "--verify", &format!("refs/heads/{branch}")]).is_ok();
+    let local_exists = git(
+        &rp,
+        &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
+    )
+    .is_ok();
     if local_exists {
         git(&rp, &["worktree", "add", &wt_str, branch])
             .map_err(|e| format!("worktree add: {e}"))?;
