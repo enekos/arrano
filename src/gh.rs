@@ -1,9 +1,11 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
 
 use serde_json::Value;
 
-use crate::model::{parse_detail, parse_search, Pr, PrDetail};
+use crate::model::{parse_detail, parse_run_status, parse_search, Pr, PrDetail, RunStatus};
+
+const MAX_LOG_BYTES: u64 = 500_000;
 
 pub type GhResult<T> = Result<T, String>;
 
@@ -24,6 +26,64 @@ fn run(args: &[&str]) -> GhResult<String> {
             err.to_string()
         };
         Err(format!("gh {}: {}", args.first().unwrap_or(&""), err))
+    }
+}
+
+fn append_capped(bytes: &mut Vec<u8>, chunk: &[u8], max: usize) -> bool {
+    bytes.extend_from_slice(chunk);
+    if bytes.len() <= max {
+        return false;
+    }
+    let excess = bytes.len() - max;
+    bytes.drain(..excess);
+    true
+}
+
+fn run_capped(args: &[&str], max_bytes: u64) -> GhResult<String> {
+    let mut child = Command::new("gh")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("failed to spawn gh: {e}"))?;
+    let mut stdout = child.stdout.take().ok_or("gh stdout unavailable")?;
+    let stderr = child.stderr.take().ok_or("gh stderr unavailable")?;
+    let err_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        stderr.take(64 * 1024).read_to_end(&mut buf).map(|_| buf)
+    });
+    let mut bytes = Vec::new();
+    let mut truncated = false;
+    let read = (|| -> std::io::Result<()> {
+        let mut chunk = [0_u8; 16 * 1024];
+        loop {
+            let n = stdout.read(&mut chunk)?;
+            if n == 0 {
+                return Ok(());
+            }
+            truncated |= append_capped(&mut bytes, &chunk[..n], max_bytes as usize);
+        }
+    })();
+    let status = child.wait().map_err(|e| e.to_string())?;
+    let err = err_reader
+        .join()
+        .map_err(|_| "gh stderr reader panicked".to_string())?
+        .map_err(|e| e.to_string())?;
+    read.map_err(|e| e.to_string())?;
+    if !status.success() {
+        let msg = String::from_utf8_lossy(&err);
+        return Err(if msg.trim().is_empty() {
+            format!("gh {} failed with {status}", args.first().unwrap_or(&""))
+        } else {
+            msg.trim().to_string()
+        });
+    }
+    let out = String::from_utf8_lossy(&bytes).into_owned();
+    if truncated {
+        Ok(format!("[older log output truncated by arrano]\n\n{out}"))
+    } else {
+        Ok(out)
     }
 }
 
@@ -61,7 +121,12 @@ fn is_transient(err: &str) -> bool {
 }
 
 fn graphql(query: &str, fields: &[(&str, &str)], ints: &[(&str, u64)]) -> GhResult<Value> {
-    let mut args: Vec<String> = vec!["api".into(), "graphql".into(), "-f".into(), format!("query={query}")];
+    let mut args: Vec<String> = vec![
+        "api".into(),
+        "graphql".into(),
+        "-f".into(),
+        format!("query={query}"),
+    ];
     for (k, v) in fields {
         args.push("-f".into());
         args.push(format!("{k}={v}"));
@@ -75,9 +140,7 @@ fn graphql(query: &str, fields: &[(&str, &str)], ints: &[(&str, u64)]) -> GhResu
     let mut attempt = 0;
     loop {
         match run(&refs) {
-            Ok(out) => {
-                return serde_json::from_str(&out).map_err(|e| format!("bad gh json: {e}"))
-            }
+            Ok(out) => return serde_json::from_str(&out).map_err(|e| format!("bad gh json: {e}")),
             Err(e) if attempt < 2 && is_transient(&e) => {
                 std::thread::sleep(delay);
                 delay *= 2;
@@ -99,7 +162,7 @@ query($q: String!) {
   search(query: $q, type: ISSUE, first: 50) {
     nodes {
       ... on PullRequest {
-        id number title url isDraft updatedAt headRefName baseRefName
+        id number title url state isDraft updatedAt headRefName headRefOid baseRefName
         additions deletions reviewDecision
         repository { nameWithOwner }
         author { login }
@@ -122,7 +185,9 @@ pub fn fetch_ci(keys: &[(String, u64)]) -> GhResult<Vec<(String, u64, crate::mod
     }
     let mut q = String::from("query {");
     for (i, (repo, number)) in keys.iter().enumerate() {
-        let Some((owner, name)) = repo.split_once('/') else { continue };
+        let Some((owner, name)) = repo.split_once('/') else {
+            continue;
+        };
         q.push_str(&format!(
             " p{i}: repository(owner: \"{owner}\", name: \"{name}\") {{ \
              pullRequest(number: {number}) {{ \
@@ -149,7 +214,7 @@ const DETAIL_QUERY: &str = r#"
 query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     pullRequest(number: $number) {
-      id number title body url isDraft state baseRefName headRefName
+      id number title body url isDraft state baseRefName headRefName headRefOid
       additions deletions changedFiles
       mergeable mergeStateStatus reviewDecision updatedAt
       author { login }
@@ -157,10 +222,10 @@ query($owner: String!, $name: String!, $number: Int!) {
         author { login } body createdAt url
         reactionGroups { content reactors { totalCount } }
       } }
-      reviews(first: 50) { nodes { author { login } state body createdAt url } }
+      reviews(last: 50) { nodes { author { login } state body createdAt url commit { oid } } }
       reviewThreads(first: 100) {
         nodes {
-          id isResolved isOutdated path line
+          id isResolved isOutdated path line startLine diffSide
           comments(first: 50) { nodes {
             author { login } body createdAt databaseId url diffHunk
             reactionGroups { content reactors { totalCount } }
@@ -184,12 +249,76 @@ pub fn pr_detail(repo: &str, number: u64) -> GhResult<PrDetail> {
     let (owner, name) = repo
         .split_once('/')
         .ok_or_else(|| format!("bad repo: {repo}"))?;
-    let v = graphql(DETAIL_QUERY, &[("owner", owner), ("name", name)], &[("number", number)])?;
+    let v = graphql(
+        DETAIL_QUERY,
+        &[("owner", owner), ("name", name)],
+        &[("number", number)],
+    )?;
     parse_detail(&v, repo).ok_or_else(|| format!("PR {repo}#{number} not found"))
 }
 
 pub fn pr_diff(repo: &str, number: u64) -> GhResult<String> {
     run(&["pr", "diff", &number.to_string(), "--repo", repo])
+}
+
+pub fn pr_diff_since(repo: &str, base: &str, head: &str) -> GhResult<String> {
+    run(&[
+        "api",
+        &format!("repos/{repo}/compare/{base}...{head}"),
+        "-H",
+        "Accept: application/vnd.github.v3.diff",
+    ])
+}
+
+pub fn set_draft(repo: &str, number: u64, draft: bool) -> GhResult<String> {
+    let number = number.to_string();
+    let mut args = vec!["pr", "ready", &number, "--repo", repo];
+    if draft {
+        args.push("--undo");
+    }
+    run(&args)?;
+    Ok(if draft {
+        format!("converted {repo}#{number} to draft")
+    } else {
+        format!("marked {repo}#{number} ready for review")
+    })
+}
+
+pub fn set_closed(repo: &str, number: u64, closed: bool) -> GhResult<String> {
+    let command = if closed { "close" } else { "reopen" };
+    run(&["pr", command, &number.to_string(), "--repo", repo])?;
+    Ok(if closed {
+        format!("closed {repo}#{number}")
+    } else {
+        format!("reopened {repo}#{number}")
+    })
+}
+
+pub fn request_reviewers(repo: &str, number: u64, reviewers: &[String]) -> GhResult<String> {
+    if reviewers.is_empty() || reviewers.len() > 20 {
+        return Err("enter between 1 and 20 reviewers".into());
+    }
+    if reviewers.iter().any(|r| {
+        r.is_empty() || r.len() > 39 || !r.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return Err("reviewers must be comma-separated GitHub logins".into());
+    }
+    let payload = serde_json::json!({ "reviewers": reviewers }).to_string();
+    run_stdin(
+        &[
+            "api",
+            "-X",
+            "POST",
+            &format!("repos/{repo}/pulls/{number}/requested_reviewers"),
+            "--input",
+            "-",
+        ],
+        &payload,
+    )?;
+    Ok(format!(
+        "requested review from {} on {repo}#{number}",
+        reviewers.join(", ")
+    ))
 }
 
 /// method: "squash" | "merge" | "rebase"
@@ -235,7 +364,11 @@ mutation($id: ID!) {
 "#;
 
 pub fn set_thread_resolved(thread_id: &str, resolved: bool) -> GhResult<String> {
-    let q = if resolved { RESOLVE_MUTATION } else { UNRESOLVE_MUTATION };
+    let q = if resolved {
+        RESOLVE_MUTATION
+    } else {
+        UNRESOLVE_MUTATION
+    };
     graphql(q, &[("id", thread_id)], &[])?;
     Ok(if resolved {
         "thread resolved".into()
@@ -327,17 +460,77 @@ pub fn submit_review(
     ))
 }
 
+pub fn run_log(
+    repo: &str,
+    run_id: u64,
+    job_id: Option<u64>,
+    failed_only: bool,
+) -> GhResult<String> {
+    let run_id = run_id.to_string();
+    let job = job_id.map(|id| id.to_string());
+    let mut args = vec!["run", "view", &run_id, "--repo", repo];
+    if let Some(job) = &job {
+        args.extend(["--job", job]);
+    }
+    args.push(if failed_only { "--log-failed" } else { "--log" });
+    run_capped(&args, MAX_LOG_BYTES)
+}
+
+pub fn run_status(repo: &str, run_id: u64) -> GhResult<RunStatus> {
+    let out = run(&[
+        "run",
+        "view",
+        &run_id.to_string(),
+        "--repo",
+        repo,
+        "--json",
+        "name,status,conclusion,url",
+    ])?;
+    serde_json::from_str(&out)
+        .map(|v| parse_run_status(&v))
+        .map_err(|e| format!("bad gh run json: {e}"))
+}
+
 /// Rerun the failed jobs of a GitHub Actions workflow run (mutates CI).
 pub fn rerun_run(repo: &str, run_id: u64) -> GhResult<String> {
-    run(&["run", "rerun", &run_id.to_string(), "--failed", "--repo", repo])?;
+    run(&[
+        "run",
+        "rerun",
+        &run_id.to_string(),
+        "--failed",
+        "--repo",
+        repo,
+    ])?;
     Ok(format!("rerun requested for run {run_id} ({repo})"))
 }
 
 pub fn open_url(url: &str) {
-    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    let opener = if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
     let _ = Command::new(opener)
         .arg(url)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capped_output_retains_the_newest_bytes() {
+        let mut bytes = Vec::new();
+        assert!(!append_capped(&mut bytes, b"abc", 5));
+        assert!(!append_capped(&mut bytes, b"de", 5));
+        assert!(append_capped(&mut bytes, b"fghij", 5));
+        assert_eq!(bytes, b"fghij");
+        assert!(append_capped(&mut bytes, b"klm", 5));
+        assert_eq!(bytes, b"ijklm");
+        assert!(append_capped(&mut bytes, b"abcdefgh", 5));
+        assert_eq!(bytes, b"defgh");
+    }
 }

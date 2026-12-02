@@ -16,10 +16,12 @@ pub struct Pr {
     pub title: String,
     pub url: String,
     pub author: String,
+    pub state: String,
     pub is_draft: bool,
     pub updated_at: String,
     pub base_ref: String,
     pub head_ref: String,
+    pub head_sha: String,
     pub review_decision: String,
     pub ci: Ci,
 }
@@ -43,6 +45,7 @@ pub struct Review {
     pub body: String,
     pub created_at: String,
     pub url: String,
+    pub commit: String,
 }
 
 #[derive(Clone, Debug)]
@@ -50,6 +53,8 @@ pub struct Thread {
     pub id: String,
     pub path: String,
     pub line: Option<i64>,
+    pub start_line: Option<i64>,
+    pub diff_side: String,
     pub resolved: bool,
     pub outdated: bool,
     /// diff context of the first comment, for display
@@ -90,6 +95,41 @@ pub fn workflow_run_ref(url: &str) -> Option<(String, u64)> {
     Some((format!("{owner}/{repo}"), id))
 }
 
+pub fn workflow_job_ref(url: &str) -> Option<(String, u64, u64)> {
+    let segs: Vec<&str> = url.split('/').filter(|s| !s.is_empty()).collect();
+    let i = segs.iter().position(|&s| s == "actions")?;
+    if i < 4 || segs.get(i + 1) != Some(&"runs") || segs.get(i + 3) != Some(&"job") {
+        return None;
+    }
+    let (owner, repo) = (segs[i - 2], segs[i - 1]);
+    let run_id = segs.get(i + 2)?.parse().ok()?;
+    let job_id = segs.get(i + 4)?.parse().ok()?;
+    Some((format!("{owner}/{repo}"), run_id, job_id))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RunStatus {
+    pub name: String,
+    pub status: String,
+    pub conclusion: String,
+    pub url: String,
+}
+
+impl RunStatus {
+    pub fn finished(&self) -> bool {
+        self.status == "COMPLETED"
+    }
+}
+
+pub fn parse_run_status(v: &Value) -> RunStatus {
+    RunStatus {
+        name: s(v, "/name"),
+        status: s(v, "/status"),
+        conclusion: s(v, "/conclusion"),
+        url: s(v, "/url"),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct PrDetail {
     pub repo: String,
@@ -102,6 +142,7 @@ pub struct PrDetail {
     pub is_draft: bool,
     pub base_ref: String,
     pub head_ref: String,
+    pub head_sha: String,
     pub additions: i64,
     pub deletions: i64,
     pub changed_files: i64,
@@ -115,7 +156,10 @@ pub struct PrDetail {
 }
 
 fn s(v: &Value, ptr: &str) -> String {
-    v.pointer(ptr).and_then(|x| x.as_str()).unwrap_or("").to_string()
+    v.pointer(ptr)
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string()
 }
 
 fn i(v: &Value, ptr: &str) -> i64 {
@@ -155,10 +199,12 @@ pub fn parse_search(root: &Value) -> Vec<Pr> {
             title: s(n, "/title"),
             url: s(n, "/url"),
             author: s(n, "/author/login"),
+            state: s(n, "/state"),
             is_draft: b(n, "/isDraft"),
             updated_at: s(n, "/updatedAt"),
             base_ref: s(n, "/baseRefName"),
             head_ref: s(n, "/headRefName"),
+            head_sha: s(n, "/headRefOid"),
             review_decision: s(n, "/reviewDecision"),
             ci,
         });
@@ -232,8 +278,8 @@ pub fn parse_detail(root: &Value, repo: &str) -> Option<PrDetail> {
                     body: s(r, "/body"),
                     created_at: s(r, "/createdAt"),
                     url: s(r, "/url"),
+                    commit: s(r, "/commit/oid"),
                 })
-                .filter(|r| !(r.body.is_empty() && r.state == "COMMENTED"))
                 .collect()
         })
         .unwrap_or_default();
@@ -247,6 +293,8 @@ pub fn parse_detail(root: &Value, repo: &str) -> Option<PrDetail> {
                     id: s(t, "/id"),
                     path: s(t, "/path"),
                     line: t.pointer("/line").and_then(|x| x.as_i64()),
+                    start_line: t.pointer("/startLine").and_then(|x| x.as_i64()),
+                    diff_side: s(t, "/diffSide"),
                     resolved: b(t, "/isResolved"),
                     outdated: b(t, "/isOutdated"),
                     hunk: s(t, "/comments/nodes/0/diffHunk"),
@@ -299,6 +347,7 @@ pub fn parse_detail(root: &Value, repo: &str) -> Option<PrDetail> {
         is_draft: b(pr, "/isDraft"),
         base_ref: s(pr, "/baseRefName"),
         head_ref: s(pr, "/headRefName"),
+        head_sha: s(pr, "/headRefOid"),
         additions: i(pr, "/additions"),
         deletions: i(pr, "/deletions"),
         changed_files: i(pr, "/changedFiles"),
@@ -310,6 +359,76 @@ pub fn parse_detail(root: &Value, repo: &str) -> Option<PrDetail> {
         threads,
         checks,
     })
+}
+
+pub fn checks_ci(checks: &[Check]) -> Ci {
+    if checks.is_empty() {
+        return Ci::None;
+    }
+    if checks.iter().any(Check::failed) {
+        return Ci::Fail;
+    }
+    if checks.iter().any(|c| c.status != "COMPLETED") {
+        return Ci::Pending;
+    }
+    if checks
+        .iter()
+        .all(|c| matches!(c.conclusion.as_str(), "SUCCESS" | "NEUTRAL" | "SKIPPED"))
+    {
+        Ci::Pass
+    } else {
+        Ci::None
+    }
+}
+
+pub fn stack_chain(prs: &[Pr], repo: &str, number: u64) -> Vec<u64> {
+    let Some(target) = prs
+        .iter()
+        .position(|p| p.repo == repo && p.number == number)
+    else {
+        return Vec::new();
+    };
+    let mut chain = vec![target];
+    let mut seen = std::collections::HashSet::from([target]);
+    let mut cursor = target;
+    loop {
+        let current = &prs[cursor];
+        let parent = prs.iter().enumerate().find(|(i, p)| {
+            *i != cursor
+                && p.repo == current.repo
+                && p.head_ref == current.base_ref
+                && (p.state.is_empty() || p.state == "OPEN")
+        });
+        let Some((i, _)) = parent else { break };
+        if !seen.insert(i) {
+            break;
+        }
+        chain.insert(0, i);
+        cursor = i;
+    }
+    cursor = target;
+    loop {
+        let current = &prs[cursor];
+        let child = prs
+            .iter()
+            .enumerate()
+            .filter(|(i, p)| {
+                !seen.contains(i)
+                    && p.repo == current.repo
+                    && p.base_ref == current.head_ref
+                    && (p.state.is_empty() || p.state == "OPEN")
+            })
+            .min_by_key(|(_, p)| p.number);
+        let Some((i, _)) = child else { break };
+        seen.insert(i);
+        chain.push(i);
+        cursor = i;
+    }
+    if chain.len() > 1 {
+        chain.into_iter().map(|i| prs[i].number).collect()
+    } else {
+        Vec::new()
+    }
 }
 
 /// An inline comment queued locally, submitted as part of one review.
@@ -347,7 +466,12 @@ pub fn map_diff(lines: &[String]) -> Vec<Option<DiffTarget>> {
         } else if l.starts_with("+++") || l.starts_with("---") || l.starts_with('\\') {
             out.push(None);
         } else if let Some(rest) = l.strip_prefix("@@ -") {
-            let nums = |s: &str| s.split(',').next().and_then(|x| x.parse::<u64>().ok()).unwrap_or(1);
+            let nums = |s: &str| {
+                s.split(',')
+                    .next()
+                    .and_then(|x| x.parse::<u64>().ok())
+                    .unwrap_or(1)
+            };
             let mut parts = rest.splitn(2, " +");
             old_ln = nums(parts.next().unwrap_or("1"));
             new_ln = parts
@@ -358,13 +482,25 @@ pub fn map_diff(lines: &[String]) -> Vec<Option<DiffTarget>> {
             out.push(None);
         } else if let Some(p) = &path {
             if l.starts_with('+') {
-                out.push(Some(DiffTarget { path: p.clone(), line: new_ln, side: "RIGHT" }));
+                out.push(Some(DiffTarget {
+                    path: p.clone(),
+                    line: new_ln,
+                    side: "RIGHT",
+                }));
                 new_ln += 1;
             } else if l.starts_with('-') {
-                out.push(Some(DiffTarget { path: p.clone(), line: old_ln, side: "LEFT" }));
+                out.push(Some(DiffTarget {
+                    path: p.clone(),
+                    line: old_ln,
+                    side: "LEFT",
+                }));
                 old_ln += 1;
             } else {
-                out.push(Some(DiffTarget { path: p.clone(), line: new_ln, side: "RIGHT" }));
+                out.push(Some(DiffTarget {
+                    path: p.clone(),
+                    line: new_ln,
+                    side: "RIGHT",
+                }));
                 old_ln += 1;
                 new_ln += 1;
             }
@@ -430,17 +566,18 @@ mod tests {
         let root: Value = serde_json::from_str(
             r#"{"data":{"repository":{"pullRequest":{
                 "id":"PR_x","number":7,"title":"t","body":"","url":"u","isDraft":false,
-                "state":"OPEN","baseRefName":"master","headRefName":"feat",
+                "state":"OPEN","baseRefName":"master","headRefName":"feat","headRefOid":"abc123",
                 "additions":10,"deletions":2,"changedFiles":3,
                 "mergeable":"MERGEABLE","mergeStateStatus":"CLEAN","reviewDecision":"APPROVED",
                 "updatedAt":"2026-08-01T00:00:00Z","author":{"login":"me"},
                 "comments":{"nodes":[{"author":{"login":"a"},"body":"hi","createdAt":"2026-08-01T00:00:00Z"}]},
                 "reviews":{"nodes":[
-                    {"author":{"login":"b"},"state":"COMMENTED","body":"","createdAt":"x"},
-                    {"author":{"login":"c"},"state":"APPROVED","body":"lgtm","createdAt":"x"}
+                    {"author":{"login":"b"},"state":"COMMENTED","body":"","createdAt":"x","commit":{"oid":"old"}},
+                    {"author":{"login":"c"},"state":"APPROVED","body":"lgtm","createdAt":"x","commit":{"oid":"new"}}
                 ]},
                 "reviewThreads":{"nodes":[{
                     "id":"T_1","isResolved":false,"isOutdated":false,"path":"src/a.rs","line":12,
+                    "startLine":10,"diffSide":"RIGHT",
                     "comments":{"nodes":[{"author":{"login":"d"},"body":"why?","createdAt":"x"}]}
                 }]},
                 "commits":{"nodes":[{"commit":{"statusCheckRollup":{
@@ -456,10 +593,14 @@ mod tests {
         .unwrap();
         let d = parse_detail(&root, "o/r").unwrap();
         assert_eq!(d.number, 7);
-        // empty COMMENTED review is dropped, APPROVED kept
-        assert_eq!(d.reviews.len(), 1);
+        assert_eq!(d.head_sha, "abc123");
+        assert_eq!(d.reviews[1].commit, "new");
+        assert_eq!(d.reviews.len(), 2);
+        assert_eq!(d.reviews[0].state, "COMMENTED");
         assert_eq!(d.threads.len(), 1);
         assert_eq!(d.threads[0].line, Some(12));
+        assert_eq!(d.threads[0].start_line, Some(10));
+        assert_eq!(d.threads[0].diff_side, "RIGHT");
         assert_eq!(d.checks.len(), 2);
         // name already contains " / " -> no workflow prefix
         assert_eq!(d.checks[0].name, "build / test");
@@ -478,9 +619,15 @@ mod tests {
             Some(("acme/api".into(), 42))
         );
         // external CI and malformed urls yield nothing
-        assert_eq!(workflow_run_ref("https://circleci.com/gh/acme/api/123"), None);
+        assert_eq!(
+            workflow_run_ref("https://circleci.com/gh/acme/api/123"),
+            None
+        );
         assert_eq!(workflow_run_ref(""), None);
-        assert_eq!(workflow_run_ref("https://github.com/acme/api/actions/runs/abc"), None);
+        assert_eq!(
+            workflow_run_ref("https://github.com/acme/api/actions/runs/abc"),
+            None
+        );
         assert_eq!(workflow_run_ref("https://github.com/actions/runs/42"), None);
     }
 
@@ -517,15 +664,126 @@ mod tests {
         .collect();
         let map = map_diff(&diff);
         assert!(map[0].is_none() && map[4].is_none());
-        assert_eq!(map[5], Some(DiffTarget { path: "src/a.rs".into(), line: 20, side: "RIGHT" }));
-        assert_eq!(map[6], Some(DiffTarget { path: "src/a.rs".into(), line: 11, side: "LEFT" }));
-        assert_eq!(map[7], Some(DiffTarget { path: "src/a.rs".into(), line: 21, side: "RIGHT" }));
-        assert_eq!(map[8], Some(DiffTarget { path: "src/a.rs".into(), line: 22, side: "RIGHT" }));
+        assert_eq!(
+            map[5],
+            Some(DiffTarget {
+                path: "src/a.rs".into(),
+                line: 20,
+                side: "RIGHT"
+            })
+        );
+        assert_eq!(
+            map[6],
+            Some(DiffTarget {
+                path: "src/a.rs".into(),
+                line: 11,
+                side: "LEFT"
+            })
+        );
+        assert_eq!(
+            map[7],
+            Some(DiffTarget {
+                path: "src/a.rs".into(),
+                line: 21,
+                side: "RIGHT"
+            })
+        );
+        assert_eq!(
+            map[8],
+            Some(DiffTarget {
+                path: "src/a.rs".into(),
+                line: 22,
+                side: "RIGHT"
+            })
+        );
     }
 
     #[test]
     fn wrap_never_panics_on_unicode() {
         assert_eq!(rel_time("not a date"), "");
         assert!(!rel_time("2026-08-01T00:00:00Z").is_empty());
+    }
+
+    #[test]
+    fn parses_job_urls_and_run_status() {
+        assert_eq!(
+            workflow_job_ref("https://github.com/acme/api/actions/runs/123/job/987"),
+            Some(("acme/api".into(), 123, 987))
+        );
+        assert_eq!(
+            workflow_job_ref("https://github.com/acme/api/actions/runs/123"),
+            None
+        );
+        let status = parse_run_status(&serde_json::json!({
+            "name": "CI",
+            "status": "COMPLETED",
+            "conclusion": "SUCCESS",
+            "url": "https://example.test/run"
+        }));
+        assert!(status.finished());
+        assert_eq!(status.name, "CI");
+        assert_eq!(status.conclusion, "SUCCESS");
+    }
+
+    #[test]
+    fn aggregates_check_state() {
+        let check = |status: &str, conclusion: &str| Check {
+            name: "test".into(),
+            status: status.into(),
+            conclusion: conclusion.into(),
+            url: String::new(),
+        };
+        assert_eq!(checks_ci(&[]), Ci::None);
+        assert_eq!(checks_ci(&[check("COMPLETED", "SUCCESS")]), Ci::Pass);
+        assert_eq!(
+            checks_ci(&[check("COMPLETED", "SUCCESS"), check("IN_PROGRESS", "")]),
+            Ci::Pending
+        );
+        assert_eq!(
+            checks_ci(&[check("COMPLETED", "SUCCESS"), check("COMPLETED", "FAILURE")]),
+            Ci::Fail
+        );
+    }
+
+    fn stack_pr(number: u64, head: &str, base: &str) -> Pr {
+        Pr {
+            id: format!("PR_{number}"),
+            repo: "o/r".into(),
+            number,
+            title: format!("PR {number}"),
+            url: String::new(),
+            author: "a".into(),
+            state: "OPEN".into(),
+            is_draft: false,
+            updated_at: String::new(),
+            base_ref: base.into(),
+            head_ref: head.into(),
+            head_sha: String::new(),
+            review_decision: String::new(),
+            ci: Ci::None,
+        }
+    }
+
+    #[test]
+    fn stack_chains_show_merge_order_and_position() {
+        let prs = vec![
+            stack_pr(3, "three", "two"),
+            stack_pr(1, "one", "main"),
+            stack_pr(2, "two", "one"),
+            stack_pr(4, "unrelated", "main"),
+        ];
+        assert_eq!(stack_chain(&prs, "o/r", 1), vec![1, 2, 3]);
+        assert_eq!(stack_chain(&prs, "o/r", 2), vec![1, 2, 3]);
+        assert_eq!(stack_chain(&prs, "o/r", 3), vec![1, 2, 3]);
+        assert!(stack_chain(&prs, "o/r", 4).is_empty());
+    }
+
+    #[test]
+    fn stack_cycles_terminate_without_duplicates() {
+        let prs = vec![stack_pr(1, "one", "two"), stack_pr(2, "two", "one")];
+        let chain = stack_chain(&prs, "o/r", 1);
+        assert_eq!(chain.len(), 2);
+        let unique: std::collections::HashSet<u64> = chain.iter().copied().collect();
+        assert_eq!(unique.len(), chain.len());
     }
 }

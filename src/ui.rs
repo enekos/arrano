@@ -4,7 +4,10 @@ use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Clear, Paragraph};
 use ratatui::Frame;
 
-use crate::app::{App, CBlock, Compose, Focus, Input, Lane, Modal, Tab, View, TABS};
+use crate::app::{
+    App, CBlock, ClaudeKind, Compose, DiffMode, Focus, Input, Lane, Modal, PrActivity, Tab, View,
+    TABS,
+};
 use crate::linear::LinearIssue;
 use crate::md;
 use crate::model::{rel_time, Check, Ci, Comment, Pr};
@@ -59,8 +62,7 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             } else {
                 "submit review".to_string()
             };
-            let mut choices =
-                vec![("a", "approve"), ("r", "request changes"), ("c", "comment")];
+            let mut choices = vec![("a", "approve"), ("r", "request changes"), ("c", "comment")];
             if n > 0 {
                 choices.push(("d", "discard queued comments"));
             }
@@ -72,7 +74,11 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             &[("y", "post it"), ("esc", "cancel")],
         ),
         Some(Modal::Rerun) => {
-            let name = app.rerun.as_ref().map(|(_, _, n)| n.as_str()).unwrap_or("run");
+            let name = app
+                .rerun
+                .as_ref()
+                .map(|(_, _, n)| n.as_str())
+                .unwrap_or("run");
             draw_choice_modal(
                 f,
                 &format!("rerun failed jobs of {name}?"),
@@ -80,7 +86,99 @@ pub fn draw(f: &mut Frame, app: &mut App) {
             )
         }
         Some(Modal::Links) => draw_links(f, app),
-        Some(Modal::Help) => draw_help(f),
+        Some(Modal::Help) => draw_help(f, app),
+        Some(Modal::PrActions) => {
+            let draft = app.selected_pr().map(|p| p.is_draft).unwrap_or(false);
+            let state = app
+                .selected_pr()
+                .map(|p| p.state.as_str())
+                .unwrap_or("OPEN");
+            let open = state.is_empty() || state == "OPEN";
+            let mut choices = Vec::new();
+            if open {
+                choices.push((
+                    "d",
+                    if draft {
+                        "mark ready for review"
+                    } else {
+                        "convert to draft"
+                    },
+                ));
+            }
+            if state != "MERGED" {
+                choices.push(("c", if open { "close PR" } else { "reopen PR" }));
+            }
+            if open {
+                choices.push(("r", "request / re-request reviewers"));
+            }
+            draw_choice_modal(f, "PR actions", &choices);
+        }
+        Some(Modal::ConfirmClose) => {
+            let (repo, number, close) = app
+                .close_pr
+                .as_ref()
+                .map(|(r, n, c)| (r.as_str(), *n, *c))
+                .unwrap_or(("PR", 0, true));
+            draw_choice_modal(
+                f,
+                &format!(
+                    "{} {repo}#{number}?",
+                    if close { "close" } else { "reopen" }
+                ),
+                &[("y", "confirm"), ("esc", "cancel")],
+            );
+        }
+        Some(Modal::Yank) => {
+            draw_choice_modal(
+                f,
+                "copy to clipboard",
+                &[("u", "PR URL"), ("b", "head branch")],
+            );
+        }
+        Some(Modal::DiffFiles) => {
+            let items: Vec<String> = app
+                .diff_files
+                .iter()
+                .map(|(path, _)| path.clone())
+                .collect();
+            draw_picker(f, "diff files", &items, app.diff_files_sel);
+        }
+        Some(Modal::LinearStates) => {
+            let items: Vec<String> = app
+                .linear_states
+                .iter()
+                .map(|s| format!("{} ({})", s.name, s.state_type))
+                .collect();
+            let title = app
+                .linear_states_issue
+                .as_ref()
+                .map(|(ident, _)| format!("{ident} — workflow state"))
+                .unwrap_or_else(|| "Linear workflow state".into());
+            draw_picker(f, &title, &items, app.linear_states_sel);
+        }
+        Some(Modal::LinearReview) => {
+            let title = app
+                .linear_review
+                .as_ref()
+                .map(|t| format!("move {} to {}?", t.issue.identifier, t.target.name))
+                .unwrap_or_else(|| "update Linear issue?".into());
+            draw_choice_modal(f, &title, &[("y", "update state"), ("esc", "not now")]);
+        }
+        Some(Modal::ConfirmSuggestion) => {
+            let title = app
+                .suggestion
+                .as_ref()
+                .map(|(s, _, _, _)| format!("apply {}:{}-{} locally?", s.path, s.start, s.end))
+                .unwrap_or_else(|| "apply suggestion locally?".into());
+            draw_choice_modal(
+                f,
+                &title,
+                &[
+                    ("y", "apply in PR worktree; do not commit or push"),
+                    ("esc", "cancel"),
+                ],
+            );
+        }
         None => {}
     }
 
@@ -131,7 +229,10 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
         Some(o) => format!(" arrano · {o} "),
         None => " arrano ".to_string(),
     };
-    let mut title_spans = vec![Span::styled(brand, Style::new().add_modifier(Modifier::BOLD))];
+    let mut title_spans = vec![Span::styled(
+        brand,
+        Style::new().add_modifier(Modifier::BOLD),
+    )];
     for lane in [Lane::Mine, Lane::Review, Lane::Search] {
         let n = app.lanes[lane as usize].prs.len();
         let label = format!("[{}] {} ({}) ", lane as usize + 1, lane.title(), n);
@@ -157,8 +258,15 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
         .title(Line::from(title_spans));
     if let Some(at) = ls.fetched_at {
         let secs = at.elapsed().as_secs();
-        let age = if secs < 60 { format!(" synced {secs}s ago ") } else { format!(" synced {}m ago ", secs / 60) };
-        block = block.title_bottom(Line::from(Span::styled(age, Style::new().fg(Color::DarkGray))));
+        let age = if secs < 60 {
+            format!(" synced {secs}s ago ")
+        } else {
+            format!(" synced {}m ago ", secs / 60)
+        };
+        block = block.title_bottom(Line::from(Span::styled(
+            age,
+            Style::new().fg(Color::DarkGray),
+        )));
     }
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -180,7 +288,10 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
             "no open PRs"
         };
         for l in msg.lines() {
-            lines.push(Line::from(Span::styled(l.to_string(), Style::new().fg(Color::DarkGray))));
+            lines.push(Line::from(Span::styled(
+                l.to_string(),
+                Style::new().fg(Color::DarkGray),
+            )));
         }
     } else if vis.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -193,7 +304,11 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
             let pr = &ls.prs[idx];
             if pr.repo != last_repo {
                 last_repo = &pr.repo;
-                let header = if app.org.is_some() { short_repo(&pr.repo) } else { &pr.repo };
+                let header = if app.org.is_some() {
+                    short_repo(&pr.repo)
+                } else {
+                    &pr.repo
+                };
                 lines.push(Line::from(Span::styled(
                     format!(" {header}"),
                     Style::new().fg(Color::Magenta).add_modifier(Modifier::BOLD),
@@ -202,20 +317,52 @@ fn draw_list(f: &mut Frame, app: &App, area: Rect) {
             if pos == ls.sel {
                 sel_line = lines.len();
             }
-            lines.push(pr_row(pr, pos == ls.sel, app.lane != Lane::Mine, inner.width));
+            let activity = app
+                .activity
+                .get(&(pr.repo.clone(), pr.number))
+                .copied()
+                .unwrap_or_default();
+            let stack = app
+                .stacks
+                .get(&(pr.repo.clone(), pr.number))
+                .map(Vec::as_slice);
+            lines.push(pr_row(
+                pr,
+                pos == ls.sel,
+                app.lane != Lane::Mine,
+                activity,
+                stack,
+                inner.width,
+            ));
         }
     }
 
     let height = inner.height as usize;
-    let scroll = if sel_line >= height { (sel_line + 1 - height) as u16 } else { 0 };
+    let scroll = if sel_line >= height {
+        (sel_line + 1 - height) as u16
+    } else {
+        0
+    };
     f.render_widget(Paragraph::new(Text::from(lines)).scroll((scroll, 0)), inner);
 }
 
-fn pr_row(pr: &Pr, selected: bool, show_author: bool, width: u16) -> Line<'static> {
+fn pr_row(
+    pr: &Pr,
+    selected: bool,
+    show_author: bool,
+    activity: PrActivity,
+    stack: Option<&[u64]>,
+    width: u16,
+) -> Line<'static> {
     let mut spans: Vec<Span> = Vec::new();
     spans.push(Span::raw(if selected { "▶ " } else { "  " }));
     spans.push(ci_span(pr.ci));
     spans.push(review_span(&pr.review_decision));
+    if activity.any() {
+        spans.push(Span::styled("●", Style::new().fg(Color::Yellow)));
+    } else {
+        spans.push(Span::raw(" "));
+    }
     let num_style = if pr.is_draft {
         Style::new().fg(Color::DarkGray)
     } else {
@@ -223,12 +370,24 @@ fn pr_row(pr: &Pr, selected: bool, show_author: bool, width: u16) -> Line<'stati
     };
     spans.push(Span::styled(format!(" #{:<5}", pr.number), num_style));
 
+    let stack_meta = stack
+        .and_then(|chain| {
+            chain
+                .iter()
+                .position(|n| *n == pr.number)
+                .map(|pos| (pos, chain.len()))
+        })
+        .map(|(pos, len)| format!(" ⑃{}/{}", pos + 1, len))
+        .unwrap_or_default();
     let meta = if show_author {
-        format!(" {} {}", pr.author, rel_time(&pr.updated_at))
+        format!("{} {} {}", stack_meta, pr.author, rel_time(&pr.updated_at))
     } else {
-        format!(" {}", rel_time(&pr.updated_at))
+        format!("{} {}", stack_meta, rel_time(&pr.updated_at))
     };
-    let used: usize = spans.iter().map(|s| s.content.chars().count()).sum::<usize>()
+    let used: usize = spans
+        .iter()
+        .map(|s| s.content.chars().count())
+        .sum::<usize>()
         + meta.chars().count();
     let avail = (width as usize).saturating_sub(used + 1);
     let mut title: String = pr.title.chars().take(avail).collect();
@@ -261,11 +420,20 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
     let mut tab_spans: Vec<Span> = vec![Span::raw(" ")];
     for t in TABS {
         let mut label = format!(" {} ", t.title());
-        if t == Tab::Claude && app.claude.running {
-            label = format!(" {} {}", t.title(), spinner(app));
+        if t == Tab::Diff && app.detail.diff_mode == DiffMode::SinceReview {
+            label = " diff:since-review ".into();
+        }
+        if (t == Tab::Claude && app.claude.running)
+            || (t == Tab::Logs && app.logs.loading)
+            || (t == Tab::Diff && app.detail.review_diff_loading)
+        {
+            label = format!(" {} {}", label.trim(), spinner(app));
         }
         let style = if t == app.tab {
-            Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+            Style::new()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD)
         } else {
             Style::new().fg(Color::DarkGray)
         };
@@ -298,7 +466,10 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
 
     if let Some(err) = &app.detail.error {
         f.render_widget(
-            Paragraph::new(Span::styled(format!("error: {err}"), Style::new().fg(Color::Red))),
+            Paragraph::new(Span::styled(
+                format!("error: {err}"),
+                Style::new().fg(Color::Red),
+            )),
             inner,
         );
         return;
@@ -312,6 +483,7 @@ fn draw_detail(f: &mut Frame, app: &mut App, area: Rect) {
         Tab::Checks => draw_checks(f, app, inner),
         Tab::Comments => draw_comments(f, app, inner),
         Tab::Claude => draw_claude(f, app, inner),
+        Tab::Logs => draw_logs(f, app, inner),
     }
 }
 
@@ -367,18 +539,42 @@ fn draw_overview(f: &mut Frame, app: &mut App, area: Rect) {
     let w = area.width as usize;
     let mut lines: Vec<Line> = Vec::new();
     for l in wrap(&d.title, w) {
-        lines.push(Line::from(Span::styled(l, Style::new().add_modifier(Modifier::BOLD))));
+        lines.push(Line::from(Span::styled(
+            l,
+            Style::new().add_modifier(Modifier::BOLD),
+        )));
     }
-    lines.push(Line::from(Span::styled(d.url.clone(), Style::new().fg(Color::Blue))));
+    lines.push(Line::from(Span::styled(
+        d.url.clone(),
+        Style::new().fg(Color::Blue),
+    )));
     lines.push(Line::default());
-    let state = if d.is_draft { "DRAFT".to_string() } else { d.state.clone() };
+    let state = if d.is_draft {
+        "DRAFT".to_string()
+    } else {
+        d.state.clone()
+    };
     lines.push(Line::from(vec![
         Span::styled(state, Style::new().fg(Color::Yellow)),
         Span::raw("  "),
-        Span::styled(format!("{} → {}", d.head_ref, d.base_ref), Style::new().fg(Color::Cyan)),
+        Span::styled(
+            format!("{} → {}", d.head_ref, d.base_ref),
+            Style::new().fg(Color::Cyan),
+        ),
         Span::raw("  by "),
         Span::styled(d.author.clone(), Style::new().fg(Color::Magenta)),
     ]));
+    if let Some(chain) = app.stacks.get(&(d.repo.clone(), d.number)) {
+        let order = chain
+            .iter()
+            .map(|n| format!("#{n}"))
+            .collect::<Vec<_>>()
+            .join(" → ");
+        lines.push(Line::from(vec![
+            Span::styled("stack (merge order): ", Style::new().fg(Color::DarkGray)),
+            Span::styled(order, Style::new().fg(Color::Cyan)),
+        ]));
+    }
     lines.push(Line::from(vec![
         Span::styled(format!("+{}", d.additions), Style::new().fg(Color::Green)),
         Span::raw(" "),
@@ -415,7 +611,10 @@ fn draw_overview(f: &mut Frame, app: &mut App, area: Rect) {
     )));
     let body = md::clean_comment("", &d.body);
     if body.trim().is_empty() {
-        lines.push(Line::from(Span::styled("(no description)", Style::new().fg(Color::DarkGray))));
+        lines.push(Line::from(Span::styled(
+            "(no description)",
+            Style::new().fg(Color::DarkGray),
+        )));
     } else {
         lines.extend(md::render(&body, w));
     }
@@ -447,7 +646,7 @@ fn check_counts(checks: &[Check]) -> (usize, usize, usize) {
 }
 
 fn draw_diff(f: &mut Frame, app: &App, area: Rect) {
-    let Some(diff) = &app.detail.diff else {
+    let Some(diff) = app.detail.active_diff() else {
         f.render_widget(Paragraph::new(loading_line(app)), area);
         return;
     };
@@ -455,7 +654,7 @@ fn draw_diff(f: &mut Frame, app: &App, area: Rect) {
     let total = diff.lines.len();
     let sel = app.diff_sel.min(total.saturating_sub(1));
     let cursor_active = app.focus == Focus::Detail && app.tab == Tab::Diff;
-    let scroll = if sel + 1 > height { sel + 1 - height } else { 0 };
+    let scroll = (sel + 1).saturating_sub(height);
     // rows with a comment queued for the pending review
     let queued: std::collections::HashSet<(String, u64, &'static str)> = app
         .detail
@@ -464,7 +663,13 @@ fn draw_diff(f: &mut Frame, app: &App, area: Rect) {
         .and_then(|k| app.pending.get(k))
         .map(|v| {
             v.iter()
-                .map(|p| (p.path.clone(), p.line, if p.side == "LEFT" { "LEFT" } else { "RIGHT" }))
+                .map(|p| {
+                    (
+                        p.path.clone(),
+                        p.line,
+                        if p.side == "LEFT" { "LEFT" } else { "RIGHT" },
+                    )
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -482,7 +687,12 @@ fn draw_diff(f: &mut Frame, app: &App, area: Rect) {
 
         // header / hunk lines keep their single-style rendering
         let header_style = if raw.starts_with("diff --git") {
-            Some(Style::new().fg(Color::White).bg(Color::Rgb(50, 55, 65)).add_modifier(Modifier::BOLD))
+            Some(
+                Style::new()
+                    .fg(Color::White)
+                    .bg(Color::Rgb(50, 55, 65))
+                    .add_modifier(Modifier::BOLD),
+            )
         } else if raw.starts_with("+++") || raw.starts_with("---") {
             Some(Style::new().fg(Color::White).add_modifier(Modifier::BOLD))
         } else if raw.starts_with("@@") {
@@ -529,7 +739,10 @@ fn draw_diff(f: &mut Frame, app: &App, area: Rect) {
         };
 
         if let Some(hs) = header_style {
-            spans.push(Span::styled(raw.clone(), if selected { hs.bg(SEL_BG) } else { hs }));
+            spans.push(Span::styled(
+                raw.clone(),
+                if selected { hs.bg(SEL_BG) } else { hs },
+            ));
         } else if let (Some(t), false) = (target, eink) {
             // syntax-highlighted code line: marker char, then tokens
             let (marker, rest) = raw.split_at(raw.len().min(1));
@@ -563,7 +776,15 @@ fn draw_diff(f: &mut Frame, app: &App, area: Rect) {
         lines.push(Line::from(spans));
     }
     if total == 0 {
-        lines.push(Line::from(Span::styled("(empty diff)", Style::new().fg(Color::DarkGray))));
+        let message = if app.detail.diff_mode == DiffMode::SinceReview {
+            "(no changes since your last review)"
+        } else {
+            "(empty diff)"
+        };
+        lines.push(Line::from(Span::styled(
+            message,
+            Style::new().fg(Color::DarkGray),
+        )));
     }
     f.render_widget(Paragraph::new(Text::from(lines)), area);
 }
@@ -599,15 +820,37 @@ fn draw_checks(f: &mut Frame, app: &App, area: Rect) {
             Span::styled(format!("{glyph} "), Style::new().fg(color)),
             Span::styled(
                 c.name.clone(),
-                if sel { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() },
+                if sel {
+                    Style::new().add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new()
+                },
             ),
             Span::styled(format!("  {status}"), Style::new().fg(color)),
         ];
-        if sel && !c.url.is_empty() {
-            spans.push(Span::styled("  (enter/o: open)", Style::new().fg(Color::DarkGray)));
+        let run_key = crate::model::workflow_run_ref(&c.url);
+        if run_key
+            .as_ref()
+            .is_some_and(|key| app.watched_runs.contains_key(key))
+        {
+            spans.push(Span::styled("  watching", Style::new().fg(Color::Yellow)));
         }
-        if sel && c.failed() && crate::model::workflow_run_ref(&c.url).is_some() {
-            spans.push(Span::styled("  (t: rerun failed jobs)", Style::new().fg(Color::DarkGray)));
+        if sel && run_key.is_some() {
+            spans.push(Span::styled(
+                "  (enter: logs · R: explain · W: watch · o: open)",
+                Style::new().fg(Color::DarkGray),
+            ));
+        } else if sel && !c.url.is_empty() {
+            spans.push(Span::styled(
+                "  (o: open)",
+                Style::new().fg(Color::DarkGray),
+            ));
+        }
+        if sel && c.failed() && run_key.is_some() {
+            spans.push(Span::styled(
+                "  (t: rerun)",
+                Style::new().fg(Color::DarkGray),
+            ));
         }
         lines.push(Line::from(spans));
     }
@@ -637,7 +880,10 @@ fn reactions_line(reactions: &[(String, i64)]) -> Option<Line<'static>> {
     let mut spans: Vec<Span> = Vec::new();
     for (emoji, n) in reactions {
         spans.push(Span::raw(format!("{emoji} ")));
-        spans.push(Span::styled(format!("{n}  "), Style::new().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            format!("{n}  "),
+            Style::new().fg(Color::DarkGray),
+        ));
     }
     Some(Line::from(spans))
 }
@@ -662,7 +908,10 @@ fn hunk_lines(hunk: &str, w: usize, max: usize) -> Vec<Line<'static>> {
             if text.len() < raw.len() {
                 text.push('…');
             }
-            Line::from(vec![Span::styled("┆ ", border), Span::styled(text, Style::new().fg(fg))])
+            Line::from(vec![
+                Span::styled("┆ ", border),
+                Span::styled(text, Style::new().fg(fg)),
+            ])
         })
         .collect()
 }
@@ -715,7 +964,8 @@ fn draw_comments(f: &mut Frame, app: &App, area: Rect) {
     }
 
     for (bi, block) in app.detail.blocks.iter().enumerate() {
-        let selected = bi == app.block_sel && app.focus == Focus::Detail && app.tab == Tab::Comments;
+        let selected =
+            bi == app.block_sel && app.focus == Focus::Detail && app.tab == Tab::Comments;
         if selected {
             sel_start = lines.len();
         }
@@ -736,7 +986,10 @@ fn draw_comments(f: &mut Frame, app: &App, area: Rect) {
                     };
                     let mut head = author_spans(&r.author, &d.author);
                     head.push(Span::raw(" "));
-                    head.push(Span::styled(label, Style::new().fg(color).add_modifier(Modifier::BOLD)));
+                    head.push(Span::styled(
+                        label,
+                        Style::new().fg(color).add_modifier(Modifier::BOLD),
+                    ));
                     head.push(Span::styled(
                         format!(" · {}", rel_time(&r.created_at)),
                         Style::new().fg(Color::DarkGray),
@@ -765,7 +1018,10 @@ fn draw_comments(f: &mut Frame, app: &App, area: Rect) {
                     let arrow = if folded { "▸ " } else { "▾ " };
                     let mut head = vec![
                         Span::styled(arrow, Style::new().fg(color)),
-                        Span::styled(loc, Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                        Span::styled(
+                            loc,
+                            Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                        ),
                         Span::raw("  "),
                         Span::styled(state, Style::new().fg(color)),
                         Span::styled(
@@ -779,7 +1035,11 @@ fn draw_comments(f: &mut Frame, app: &App, area: Rect) {
                     ];
                     if selected {
                         head.push(Span::styled(
-                            if folded { "  z expand · x resolve" } else { "  z fold · x resolve · c reply" },
+                            if folded {
+                                "  z expand · x resolve"
+                            } else {
+                                "  z fold · x resolve · c reply"
+                            },
                             Style::new().fg(Color::DarkGray),
                         ));
                     }
@@ -826,7 +1086,11 @@ fn draw_comments(f: &mut Frame, app: &App, area: Rect) {
 fn draw_claude(f: &mut Frame, app: &mut App, area: Rect) {
     let w = area.width as usize;
     let mut lines: Vec<Line> = Vec::new();
-    match (&app.claude.key, app.claude.text.is_empty(), app.claude.running) {
+    match (
+        &app.claude.key,
+        app.claude.text.is_empty(),
+        app.claude.running,
+    ) {
         (None, _, _) => {
             lines.push(Line::from(Span::styled(
                 "R: run a claude code review on the selected PR's diff",
@@ -838,18 +1102,43 @@ fn draw_claude(f: &mut Frame, app: &mut App, area: Rect) {
             )));
         }
         (Some((repo, n)), true, true) => {
+            let task = match app.claude.kind {
+                ClaudeKind::Review => "reviewing",
+                ClaudeKind::CiFailure => "analyzing CI for",
+            };
             lines.push(Line::from(Span::styled(
-                format!("{} claude is reviewing {}#{}…", spinner(app), short_repo(repo), n),
+                format!(
+                    "{} claude is {task} {}#{}…",
+                    spinner(app),
+                    short_repo(repo),
+                    n
+                ),
                 Style::new().fg(Color::Yellow),
             )));
         }
         (Some((repo, n)), _, running) => {
-            let head = if running {
-                format!("{} reviewing {}#{}", spinner(app), short_repo(repo), n)
-            } else {
-                format!("review of {}#{} — P to post as comment", short_repo(repo), n)
+            let label = match app.claude.kind {
+                ClaudeKind::Review => "review",
+                ClaudeKind::CiFailure => "CI analysis",
             };
-            lines.push(Line::from(Span::styled(head, Style::new().fg(Color::Yellow))));
+            let head = if running {
+                format!(
+                    "{} {label} running for {}#{}",
+                    spinner(app),
+                    short_repo(repo),
+                    n
+                )
+            } else {
+                format!(
+                    "{label} of {}#{} — P to post as comment",
+                    short_repo(repo),
+                    n
+                )
+            };
+            lines.push(Line::from(Span::styled(
+                head,
+                Style::new().fg(Color::Yellow),
+            )));
             lines.push(Line::default());
             lines.extend(md::render(&app.claude.text, w));
         }
@@ -860,6 +1149,48 @@ fn draw_claude(f: &mut Frame, app: &mut App, area: Rect) {
     }
     let scroll = clamp_scroll(app.claude_scroll, total, area.height);
     app.claude_scroll = scroll;
+    f.render_widget(Paragraph::new(Text::from(lines)).scroll((scroll, 0)), area);
+}
+
+fn draw_logs(f: &mut Frame, app: &mut App, area: Rect) {
+    let mut lines = Vec::new();
+    if app.logs.loading {
+        f.render_widget(Paragraph::new(loading_line(app)), area);
+        return;
+    }
+    if let Some(error) = &app.logs.error {
+        lines.push(Line::from(Span::styled(
+            format!("error: {error}"),
+            Style::new().fg(Color::Red),
+        )));
+    } else if app.logs.run_key.is_none() {
+        lines.push(Line::from(Span::styled(
+            "enter in checks loads a run log; R there explains failures with claude",
+            Style::new().fg(Color::DarkGray),
+        )));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(
+                app.logs.name.clone(),
+                Style::new().add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                "  R: explain with claude · o: open run",
+                Style::new().fg(Color::DarkGray),
+            ),
+        ]));
+        lines.push(Line::default());
+        if app.logs.text.is_empty() {
+            lines.push(Line::from(Span::styled(
+                "(no log output)",
+                Style::new().fg(Color::DarkGray),
+            )));
+        } else {
+            lines.extend(app.logs.text.lines().map(|l| Line::from(l.to_string())));
+        }
+    }
+    let scroll = clamp_scroll(app.logs.scroll, lines.len(), area.height);
+    app.logs.scroll = scroll;
     f.render_widget(Paragraph::new(Text::from(lines)).scroll((scroll, 0)), area);
 }
 
@@ -888,12 +1219,16 @@ fn eink_classify(fg: Color) -> EinkClass {
         Color::Rgb(r, g, b) => {
             let (max, min) = (r.max(g).max(b), r.min(g).min(b));
             if max - min < 30 {
-                if max < 170 { EinkClass::Dim } else { EinkClass::Plain }
+                if max < 170 {
+                    EinkClass::Dim
+                } else {
+                    EinkClass::Plain
+                }
             } else if r > g.saturating_add(40) && r > b.saturating_add(40) {
                 EinkClass::Strong
-            } else if b > r.saturating_add(30) && b > g.saturating_add(20) {
-                EinkClass::Mark
-            } else if r > 140 && g > 110 && b < 90 {
+            } else if (b > r.saturating_add(30) && b > g.saturating_add(20))
+                || (r > 140 && g > 110 && b < 90)
+            {
                 EinkClass::Mark
             } else {
                 EinkClass::Plain
@@ -944,7 +1279,10 @@ fn hex_color(s: &str) -> Color {
 
 fn priority_glyph(p: i64) -> Span<'static> {
     match p {
-        1 => Span::styled("‼ ", Style::new().fg(Color::Red).add_modifier(Modifier::BOLD)),
+        1 => Span::styled(
+            "‼ ",
+            Style::new().fg(Color::Red).add_modifier(Modifier::BOLD),
+        ),
         2 => Span::styled("▲ ", Style::new().fg(Color::Rgb(255, 150, 60))),
         3 => Span::styled("■ ", Style::new().fg(Color::Yellow)),
         4 => Span::styled("▽ ", Style::new().fg(Color::DarkGray)),
@@ -1000,8 +1338,15 @@ fn draw_linear_list(f: &mut Frame, app: &App, area: Rect) {
         .title(Line::from(title_spans));
     if let Some(at) = app.linear.fetched_at {
         let secs = at.elapsed().as_secs();
-        let age = if secs < 60 { format!(" synced {secs}s ago ") } else { format!(" synced {}m ago ", secs / 60) };
-        block = block.title_bottom(Line::from(Span::styled(age, Style::new().fg(Color::DarkGray))));
+        let age = if secs < 60 {
+            format!(" synced {secs}s ago ")
+        } else {
+            format!(" synced {}m ago ", secs / 60)
+        };
+        block = block.title_bottom(Line::from(Span::styled(
+            age,
+            Style::new().fg(Color::DarkGray),
+        )));
     }
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -1009,12 +1354,25 @@ fn draw_linear_list(f: &mut Frame, app: &App, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     let mut sel_line = 0usize;
     if let Some(err) = &app.linear.error {
-        lines.push(Line::from(Span::styled(format!("error: {err}"), Style::new().fg(Color::Red))));
+        lines.push(Line::from(Span::styled(
+            format!("error: {err}"),
+            Style::new().fg(Color::Red),
+        )));
     } else if app.linear.issues.is_empty() {
-        let msg = if app.linear.loading { "loading…" } else { "no assigned issues" };
-        lines.push(Line::from(Span::styled(msg, Style::new().fg(Color::DarkGray))));
+        let msg = if app.linear.loading {
+            "loading…"
+        } else {
+            "no assigned issues"
+        };
+        lines.push(Line::from(Span::styled(
+            msg,
+            Style::new().fg(Color::DarkGray),
+        )));
     } else if vis.is_empty() {
-        lines.push(Line::from(Span::styled("no matches — esc clears", Style::new().fg(Color::DarkGray))));
+        lines.push(Line::from(Span::styled(
+            "no matches — esc clears",
+            Style::new().fg(Color::DarkGray),
+        )));
     } else {
         let mut last_state = "";
         for (pos, &idx) in vis.iter().enumerate() {
@@ -1022,7 +1380,10 @@ fn draw_linear_list(f: &mut Frame, app: &App, area: Rect) {
             if issue.state != last_state {
                 last_state = &issue.state;
                 let color = hex_color(&issue.state_color);
-                let count = vis.iter().filter(|&&i| app.linear.issues[i].state == issue.state).count();
+                let count = vis
+                    .iter()
+                    .filter(|&&i| app.linear.issues[i].state == issue.state)
+                    .count();
                 lines.push(Line::from(vec![
                     Span::styled(" ● ", Style::new().fg(color)),
                     Span::styled(
@@ -1039,7 +1400,11 @@ fn draw_linear_list(f: &mut Frame, app: &App, area: Rect) {
         }
     }
     let height = inner.height as usize;
-    let scroll = if sel_line >= height { (sel_line + 1 - height) as u16 } else { 0 };
+    let scroll = if sel_line >= height {
+        (sel_line + 1 - height) as u16
+    } else {
+        0
+    };
     f.render_widget(Paragraph::new(Text::from(lines)).scroll((scroll, 0)), inner);
 }
 
@@ -1057,8 +1422,11 @@ fn issue_row(issue: &LinearIssue, selected: bool, width: u16) -> Line<'static> {
     } else {
         format!(" {est} {}", rel_time(&issue.updated_at))
     };
-    let used: usize =
-        spans.iter().map(|s| s.content.chars().count()).sum::<usize>() + meta.chars().count();
+    let used: usize = spans
+        .iter()
+        .map(|s| s.content.chars().count())
+        .sum::<usize>()
+        + meta.chars().count();
     let avail = (width as usize).saturating_sub(used + 1);
     let mut title: String = issue.title.chars().take(avail).collect();
     if title.chars().count() < issue.title.chars().count() && !title.is_empty() {
@@ -1066,8 +1434,11 @@ fn issue_row(issue: &LinearIssue, selected: bool, width: u16) -> Line<'static> {
         title.push('…');
     }
     let pad = avail.saturating_sub(title.chars().count());
-    let title_style =
-        if selected { Style::new().add_modifier(Modifier::BOLD) } else { Style::new() };
+    let title_style = if selected {
+        Style::new().add_modifier(Modifier::BOLD)
+    } else {
+        Style::new()
+    };
     spans.push(Span::styled(title, title_style));
     spans.push(Span::raw(" ".repeat(pad)));
     spans.push(Span::styled(meta, Style::new().fg(Color::DarkGray)));
@@ -1086,8 +1457,17 @@ fn draw_linear_detail(f: &mut Frame, app: &mut App, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(border_style(app.focus == Focus::Detail))
-        .title(Line::from(Span::styled(" issue ", Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD))))
-        .title_bottom(Line::from(Span::styled(title, Style::new().fg(Color::DarkGray))));
+        .title(Line::from(Span::styled(
+            " issue ",
+            Style::new()
+                .fg(Color::Black)
+                .bg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )))
+        .title_bottom(Line::from(Span::styled(
+            title,
+            Style::new().fg(Color::DarkGray),
+        )));
     let inner = block.inner(area);
     app.page_rows = inner.height;
     f.render_widget(block, area);
@@ -1096,7 +1476,10 @@ fn draw_linear_detail(f: &mut Frame, app: &mut App, area: Rect) {
         let msg = if app.linear.loading || app.linear.jump.is_some() {
             loading_line(app)
         } else {
-            Line::from(Span::styled("nothing selected", Style::new().fg(Color::DarkGray)))
+            Line::from(Span::styled(
+                "nothing selected",
+                Style::new().fg(Color::DarkGray),
+            ))
         };
         f.render_widget(Paragraph::new(msg), inner);
         return;
@@ -1114,18 +1497,30 @@ fn draw_linear_detail(f: &mut Frame, app: &mut App, area: Rect) {
         Span::raw("  "),
         Span::styled(
             format!(" {} ", issue.state),
-            Style::new().fg(Color::Black).bg(state_color).add_modifier(Modifier::BOLD),
+            Style::new()
+                .fg(Color::Black)
+                .bg(state_color)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
         priority_glyph(issue.priority),
-        Span::styled(issue.priority_label.clone(), Style::new().fg(Color::DarkGray)),
+        Span::styled(
+            issue.priority_label.clone(),
+            Style::new().fg(Color::DarkGray),
+        ),
     ];
     let est = estimate_str(issue.estimate);
     if !est.is_empty() {
-        head.push(Span::styled(format!("  {est}"), Style::new().fg(Color::Cyan)));
+        head.push(Span::styled(
+            format!("  {est}"),
+            Style::new().fg(Color::Cyan),
+        ));
     }
     if !issue.cycle.is_empty() {
-        head.push(Span::styled(format!("  cycle {}", issue.cycle), Style::new().fg(Color::DarkGray)));
+        head.push(Span::styled(
+            format!("  cycle {}", issue.cycle),
+            Style::new().fg(Color::DarkGray),
+        ));
     }
     if let Some(d) = due_span(&issue.due_date) {
         head.push(Span::raw("  "));
@@ -1135,31 +1530,49 @@ fn draw_linear_detail(f: &mut Frame, app: &mut App, area: Rect) {
     lines.push(Line::default());
 
     for l in wrap(&issue.title, w) {
-        lines.push(Line::from(Span::styled(l, Style::new().add_modifier(Modifier::BOLD))));
+        lines.push(Line::from(Span::styled(
+            l,
+            Style::new().add_modifier(Modifier::BOLD),
+        )));
     }
     lines.push(Line::default());
 
     let mut meta: Vec<Span> = Vec::new();
     if !issue.assignee.is_empty() {
-        meta.push(Span::styled(issue.assignee.clone(), Style::new().fg(Color::Magenta)));
+        meta.push(Span::styled(
+            issue.assignee.clone(),
+            Style::new().fg(Color::Magenta),
+        ));
     }
     if !issue.project.is_empty() {
-        meta.push(Span::styled(format!("  ◆ {}", issue.project), Style::new().fg(Color::Cyan)));
+        meta.push(Span::styled(
+            format!("  ◆ {}", issue.project),
+            Style::new().fg(Color::Cyan),
+        ));
     }
     for (name, color) in &issue.labels {
         meta.push(Span::styled("  ● ", Style::new().fg(hex_color(color))));
-        meta.push(Span::styled(name.clone(), Style::new().fg(hex_color(color))));
+        meta.push(Span::styled(
+            name.clone(),
+            Style::new().fg(hex_color(color)),
+        ));
     }
     meta.push(Span::styled(
         format!("  · updated {}", rel_time(&issue.updated_at)),
         Style::new().fg(Color::DarkGray),
     ));
     lines.push(Line::from(meta));
-    lines.push(Line::from(Span::styled("─".repeat(w.min(80)), Style::new().fg(Color::DarkGray))));
+    lines.push(Line::from(Span::styled(
+        "─".repeat(w.min(80)),
+        Style::new().fg(Color::DarkGray),
+    )));
 
     let desc = md::clean_comment("", &issue.description);
     if desc.trim().is_empty() {
-        lines.push(Line::from(Span::styled("(no description)", Style::new().fg(Color::DarkGray))));
+        lines.push(Line::from(Span::styled(
+            "(no description)",
+            Style::new().fg(Color::DarkGray),
+        )));
     } else {
         lines.extend(md::render(&desc, w));
     }
@@ -1168,7 +1581,9 @@ fn draw_linear_detail(f: &mut Frame, app: &mut App, area: Rect) {
         lines.push(Line::default());
         lines.push(Line::from(Span::styled(
             format!("── comments ({}) ", issue.comments.len()),
-            Style::new().fg(Color::DarkGray).add_modifier(Modifier::BOLD),
+            Style::new()
+                .fg(Color::DarkGray)
+                .add_modifier(Modifier::BOLD),
         )));
         lines.push(Line::default());
         for c in &issue.comments {
@@ -1186,10 +1601,29 @@ fn draw_linear_detail(f: &mut Frame, app: &mut App, area: Rect) {
 // ---- status bar, modals ----
 
 fn draw_status(f: &mut Frame, app: &App, area: Rect) {
+    if let Some(Input::Reviewers { buf }) = &app.input {
+        let spans = vec![
+            Span::styled(
+                " reviewers ",
+                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(buf.clone(), Style::new().add_modifier(Modifier::BOLD)),
+            Span::styled("█", Style::new().fg(Color::Yellow)),
+            Span::styled(
+                "  comma-separated GitHub logins · enter: request/re-request · esc: cancel",
+                Style::new().fg(Color::DarkGray),
+            ),
+        ];
+        f.render_widget(Paragraph::new(Line::from(spans)), area);
+        return;
+    }
     if let Some(Input::Filter { buf }) = &app.input {
         let n = app.visible().len();
         let spans = vec![
-            Span::styled(" /", Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                " /",
+                Style::new().fg(Color::Yellow).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(buf.clone(), Style::new().add_modifier(Modifier::BOLD)),
             Span::styled("█", Style::new().fg(Color::Yellow)),
             Span::styled(
@@ -1206,7 +1640,10 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
         } else {
             Style::new().fg(Color::Black).bg(Color::Green)
         };
-        f.render_widget(Paragraph::new(Span::styled(format!(" {msg} "), style)), area);
+        f.render_widget(
+            Paragraph::new(Span::styled(format!(" {msg} "), style)),
+            area,
+        );
         return;
     }
     let keys: &[(&str, &str)] = if app.view == View::Linear {
@@ -1215,6 +1652,7 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 ("j/k", "move"),
                 ("enter", "detail"),
                 ("o", "open"),
+                ("s", "state"),
                 ("/", "filter"),
                 ("r", "refresh"),
                 ("1/2/3", "PRs"),
@@ -1225,75 +1663,103 @@ fn draw_status(f: &mut Frame, app: &App, area: Rect) {
                 ("j/k", "scroll"),
                 ("ctrl-d/u", "page"),
                 ("o", "open"),
+                ("s", "state"),
                 ("esc", "list"),
                 ("?", "help"),
             ],
         }
     } else {
         match (app.focus, app.tab) {
-        (Focus::List, _) => &[
-            ("j/k", "move"),
-            ("enter", "open"),
-            ("/", "filter"),
-            ("1/2/3", "lane"),
-            ("c", "comment"),
-            ("v", "review"),
-            ("m", "merge"),
-            ("u", "update"),
-            ("R", "claude"),
-            ("?", "help"),
-        ],
-        (Focus::Detail, Tab::Diff) => &[
-            ("h/l", "tab"),
-            ("j/k", "line"),
-            ("c", "comment line"),
-            ("v", "review"),
-            ("esc", "list"),
-        ],
-        (Focus::Detail, Tab::Comments) => &[
-            ("h/l", "tab"),
-            ("j/k", "block"),
-            ("c", "reply"),
-            ("x", "resolve"),
-            ("z", "fold"),
-            ("f", "links"),
-            ("o", "open"),
-            ("esc", "list"),
-        ],
-        (Focus::Detail, Tab::Checks) => &[
-            ("h/l", "tab"),
-            ("j/k", "check"),
-            ("o", "open run"),
-            ("t", "rerun failed"),
-            ("esc", "list"),
-            ("?", "help"),
-        ],
-        (Focus::Detail, Tab::Claude) => &[
-            ("h/l", "tab"),
-            ("j/k", "scroll"),
-            ("G", "follow"),
-            ("P", "post"),
-            ("esc", "list"),
-        ],
-        (Focus::Detail, _) => &[
-            ("h/l", "tab"),
-            ("j/k", "scroll"),
-            ("c", "comment"),
-            ("v", "review"),
-            ("m", "merge"),
-            ("u", "update"),
-            ("R", "claude"),
-            ("esc", "list"),
-        ],
+            (Focus::List, _) => &[
+                ("j/k", "move"),
+                ("enter", "open"),
+                ("/", "filter"),
+                ("1/2/3", "lane"),
+                ("c", "comment"),
+                ("v", "review"),
+                ("m", "merge"),
+                ("u", "update"),
+                ("a", "actions"),
+                ("y", "copy"),
+                ("R", "claude"),
+                ("?", "help"),
+            ],
+            (Focus::Detail, Tab::Diff) => &[
+                ("h/l", "tab"),
+                ("j/k", "line"),
+                ("]/[", "file"),
+                ("F", "files"),
+                ("D", "since review"),
+                ("c", "comment line"),
+                ("v", "review"),
+                ("esc", "list"),
+            ],
+            (Focus::Detail, Tab::Comments) => &[
+                ("h/l", "tab"),
+                ("j/k", "block"),
+                ("c", "reply"),
+                ("x", "resolve"),
+                ("z", "fold"),
+                ("f", "links"),
+                ("A", "apply suggestion"),
+                ("o", "open"),
+                ("esc", "list"),
+            ],
+            (Focus::Detail, Tab::Checks) => &[
+                ("h/l", "tab"),
+                ("j/k", "check"),
+                ("enter", "logs"),
+                ("R", "explain"),
+                ("W", "watch"),
+                ("o", "open run"),
+                ("t", "rerun failed"),
+                ("esc", "list"),
+                ("?", "help"),
+            ],
+            (Focus::Detail, Tab::Claude) => &[
+                ("h/l", "tab"),
+                ("j/k", "scroll"),
+                ("G", "follow"),
+                ("P", "post"),
+                ("esc", "list"),
+            ],
+            (Focus::Detail, Tab::Logs) => &[
+                ("h/l", "tab"),
+                ("j/k", "scroll"),
+                ("R", "explain"),
+                ("o", "open run"),
+                ("esc", "list"),
+            ],
+            (Focus::Detail, _) => &[
+                ("h/l", "tab"),
+                ("j/k", "scroll"),
+                ("c", "comment"),
+                ("v", "review"),
+                ("m", "merge"),
+                ("u", "update"),
+                ("a", "actions"),
+                ("y", "copy"),
+                ("R", "claude"),
+                ("esc", "list"),
+            ],
         }
     };
     let mut spans: Vec<Span> = Vec::new();
     if app.busy() {
-        spans.push(Span::styled(format!(" {} ", spinner(app)), Style::new().fg(Color::Yellow)));
+        spans.push(Span::styled(
+            format!(" {} ", spinner(app)),
+            Style::new().fg(Color::Yellow),
+        ));
     }
     for (k, v) in keys {
-        spans.push(Span::styled(format!(" {k} "), Style::new().fg(Color::Black).bg(Color::DarkGray)));
-        spans.push(Span::styled(format!(" {v}  "), Style::new().fg(Color::DarkGray)));
+        spans.push(Span::styled(
+            format!(" {k} "),
+            Style::new().fg(Color::Black).bg(Color::DarkGray),
+        ));
+        spans.push(Span::styled(
+            format!(" {v}  "),
+            Style::new().fg(Color::DarkGray),
+        ));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -1319,7 +1785,10 @@ fn draw_choice_modal(f: &mut Frame, title: &str, choices: &[(&str, &str)]) {
         .iter()
         .map(|(k, v)| {
             Line::from(vec![
-                Span::styled(format!("  {k} "), Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+                Span::styled(
+                    format!("  {k} "),
+                    Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+                ),
                 Span::raw(format!(" {v}")),
             ])
         })
@@ -1329,11 +1798,23 @@ fn draw_choice_modal(f: &mut Frame, title: &str, choices: &[(&str, &str)]) {
 
 fn draw_composer(f: &mut Frame, app: &App, c: &Compose) {
     let fa = f.area();
-    let area = centered(fa.width.saturating_sub(6).min(96), fa.height.saturating_sub(4).min(18), fa);
+    let area = centered(
+        fa.width.saturating_sub(6).min(96),
+        fa.height.saturating_sub(4).min(18),
+        fa,
+    );
     f.render_widget(Clear, area);
-    let border = if c.rewriting { Color::Yellow } else { Color::Cyan };
+    let border = if c.rewriting {
+        Color::Yellow
+    } else {
+        Color::Cyan
+    };
     let title = if c.rewriting {
-        format!(" {} — {} humanizing with local llm… ", c.target.describe(), spinner(app))
+        format!(
+            " {} — {} humanizing with local llm… ",
+            c.target.describe(),
+            spinner(app)
+        )
     } else {
         format!(" {} ", c.target.describe())
     };
@@ -1346,7 +1827,10 @@ fn draw_composer(f: &mut Frame, app: &App, c: &Compose) {
         .borders(Borders::ALL)
         .border_style(Style::new().fg(border))
         .title(title)
-        .title_bottom(Line::from(Span::styled(hint, Style::new().fg(Color::DarkGray))));
+        .title_bottom(Line::from(Span::styled(
+            hint,
+            Style::new().fg(Color::DarkGray),
+        )));
     let inner = block.inner(area);
     f.render_widget(block, area);
 
@@ -1362,7 +1846,10 @@ fn draw_composer(f: &mut Frame, app: &App, c: &Compose) {
         if r == c.row && !c.rewriting {
             let chars: Vec<char> = line.chars().collect();
             let before: String = chars.iter().take(c.col).collect();
-            let at: String = chars.get(c.col).map(|ch| ch.to_string()).unwrap_or(" ".into());
+            let at: String = chars
+                .get(c.col)
+                .map(|ch| ch.to_string())
+                .unwrap_or(" ".into());
             let after: String = chars.iter().skip(c.col + 1).collect();
             lines.push(Line::from(vec![
                 Span::styled(before, text_style),
@@ -1374,6 +1861,56 @@ fn draw_composer(f: &mut Frame, app: &App, c: &Compose) {
         }
     }
     f.render_widget(Paragraph::new(Text::from(lines)), inner);
+}
+
+fn draw_picker(f: &mut Frame, title: &str, items: &[String], selected: usize) {
+    let fa = f.area();
+    let longest = items.iter().map(|s| s.chars().count()).max().unwrap_or(20);
+    let w = (longest.max(title.chars().count()) as u16 + 8).min(fa.width.saturating_sub(4));
+    let h = (items.len() as u16 + 2)
+        .min(fa.height.saturating_sub(4))
+        .max(3);
+    let area = centered(w, h, fa);
+    f.render_widget(Clear, area);
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::new().fg(Color::Cyan))
+        .title(format!(" {title} "))
+        .title_bottom(Line::from(Span::styled(
+            " enter/1-9 select · j/k move · esc close ",
+            Style::new().fg(Color::DarkGray),
+        )));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let lines: Vec<Line> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            let sel = i == selected;
+            let num = if i < 9 {
+                format!("{} ", i + 1)
+            } else {
+                "  ".into()
+            };
+            Line::from(vec![
+                Span::raw(if sel { "▶ " } else { "  " }),
+                Span::styled(num, Style::new().fg(Color::Cyan)),
+                Span::styled(
+                    item.clone(),
+                    if sel {
+                        Style::new().add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::new()
+                    },
+                ),
+            ])
+        })
+        .collect();
+    let scroll = (selected + 1).saturating_sub(inner.height as usize);
+    f.render_widget(
+        Paragraph::new(Text::from(lines)).scroll((scroll as u16, 0)),
+        inner,
+    );
 }
 
 fn draw_links(f: &mut Frame, app: &App) {
@@ -1396,7 +1933,11 @@ fn draw_links(f: &mut Frame, app: &App) {
     let mut lines: Vec<Line> = Vec::new();
     for (i, (label, url)) in app.links.iter().enumerate() {
         let sel = i == app.links_sel;
-        let num = if i < 9 { format!("{} ", i + 1) } else { "  ".into() };
+        let num = if i < 9 {
+            format!("{} ", i + 1)
+        } else {
+            "  ".into()
+        };
         let mut label = label.trim().replace('\n', " ");
         if label.chars().count() > 40 {
             label = label.chars().take(39).collect::<String>() + "…";
@@ -1405,15 +1946,24 @@ fn draw_links(f: &mut Frame, app: &App) {
         let mut short_url = url.clone();
         let avail = iw.saturating_sub(used);
         if short_url.chars().count() > avail {
-            short_url = short_url.chars().take(avail.saturating_sub(1)).collect::<String>() + "…";
+            short_url = short_url
+                .chars()
+                .take(avail.saturating_sub(1))
+                .collect::<String>()
+                + "…";
         }
         let mut spans = vec![
             Span::raw(if sel { "▶ " } else { "  " }),
-            Span::styled(num, Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD)),
+            Span::styled(
+                num,
+                Style::new().fg(Color::Cyan).add_modifier(Modifier::BOLD),
+            ),
             Span::styled(
                 label,
                 if sel {
-                    Style::new().fg(Color::Rgb(97, 175, 239)).add_modifier(Modifier::BOLD)
+                    Style::new()
+                        .fg(Color::Rgb(97, 175, 239))
+                        .add_modifier(Modifier::BOLD)
                 } else {
                     Style::new().fg(Color::Rgb(97, 175, 239))
                 },
@@ -1432,51 +1982,98 @@ fn draw_links(f: &mut Frame, app: &App) {
         }
         lines.push(Line::from(spans));
     }
-    let scroll = if app.links_sel as u16 + 1 > inner.height {
-        app.links_sel as u16 + 1 - inner.height
-    } else {
-        0
-    };
+    let scroll = (app.links_sel as u16 + 1).saturating_sub(inner.height);
     f.render_widget(Paragraph::new(Text::from(lines)).scroll((scroll, 0)), inner);
 }
 
-fn draw_help(f: &mut Frame) {
+fn draw_help(f: &mut Frame, app: &App) {
     let entries: &[(&str, &str)] = &[
         ("1 / 2 / 3", "lanes: my PRs / review requested / search"),
-        ("/", "filter list; qualifiers or no local hits → GitHub search"),
+        (
+            "/",
+            "filter list; qualifiers or no local hits → GitHub search",
+        ),
         ("j / k, g / G", "move / scroll, top / bottom"),
         ("enter", "open PR detail"),
         ("tab", "toggle list ↔ detail focus"),
         ("h / l", "switch detail tab"),
-        ("o", "open in browser (PR, or check run in checks tab)"),
-        ("t (checks)", "rerun the failed jobs of the selected actions run"),
-        ("f", "link picker — open any link from the current comment/body"),
-        ("c", "comment (PR · queue on diff line · reply in comments tab)"),
+        ("] / [", "next / previous file in diff; } / { jump hunks"),
+        ("F", "diff file picker"),
+        ("D", "toggle full diff / changes since your last review"),
+        (
+            "enter (checks)",
+            "load the selected GitHub Actions log in-app",
+        ),
+        (
+            "R (checks/logs)",
+            "explain the selected CI failure with claude",
+        ),
+        (
+            "W (checks)",
+            "watch a running check; desktop notification on finish",
+        ),
+        ("o", "open in browser (PR, comment, or check run)"),
+        (
+            "t (checks)",
+            "rerun the failed jobs of the selected actions run",
+        ),
+        (
+            "f",
+            "link picker — open any link from the current comment/body",
+        ),
+        (
+            "c",
+            "comment (PR · queue on diff line · reply in comments tab)",
+        ),
         ("v", "submit review (approve / request changes / comment)"),
-        ("", "  — queued diff comments are attached and sent as ONE review"),
+        (
+            "",
+            "  — queued diff comments are attached and sent as ONE review",
+        ),
         ("w", "create/reuse a local worktree for the PR branch"),
         ("4", "linear view — your assigned issues, grouped by state"),
         ("L", "jump to the PR's Linear ticket in the linear view"),
+        ("s (linear)", "choose and update the issue's workflow state"),
         ("m", "merge PR (squash / merge / rebase)"),
         ("u", "update branch from base (rebase / merge)"),
+        (
+            "a",
+            "PR actions: draft/ready, close/reopen, request reviewers",
+        ),
+        ("y", "copy PR URL or head branch to the system clipboard"),
+        (
+            "A (comments)",
+            "apply latest thread suggestion in the local PR worktree",
+        ),
+        (
+            "● / ⑃",
+            "unread activity / stack position; opening detail marks read",
+        ),
         ("x", "resolve / unresolve review thread (comments tab)"),
         ("z", "fold / unfold thread — resolved ones start folded"),
         ("o (comments)", "open the selected comment/thread on GitHub"),
-        ("R", "run claude code review on the diff"),
+        ("R", "run claude code review; on checks/logs, diagnose CI"),
         ("P", "post claude review as PR comment"),
-        ("in composer", "ctrl-s post · ctrl-r humanize (local llm) · ctrl-z undo · esc saves a draft"),
+        (
+            "in composer",
+            "ctrl-s post · ctrl-r humanize (local llm) · ctrl-z undo · esc saves a draft",
+        ),
         ("ctrl-f / ctrl-b", "page forward / back (smooth scroll)"),
         ("mouse wheel", "scroll whatever pane is under the pointer"),
         ("r", "refresh everything"),
         ("q", "quit"),
     ];
     let h = entries.len() as u16 + 2;
-    let area = centered(64, h, f.area());
+    let area = centered(88, h, f.area());
     f.render_widget(Clear, area);
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::new().fg(Color::Cyan))
-        .title(" arrano — keys ");
+        .title(" arrano — keys ")
+        .title_bottom(Line::from(Span::styled(
+            " j/k scroll · ctrl-f/b page · esc close ",
+            Style::new().fg(Color::DarkGray),
+        )));
     let inner = block.inner(area);
     f.render_widget(block, area);
     let lines: Vec<Line> = entries
@@ -1488,5 +2085,7 @@ fn draw_help(f: &mut Frame) {
             ])
         })
         .collect();
-    f.render_widget(Paragraph::new(Text::from(lines)), inner);
+    let max_scroll = entries.len().saturating_sub(inner.height as usize) as u16;
+    let scroll = app.help_scroll.min(max_scroll);
+    f.render_widget(Paragraph::new(Text::from(lines)).scroll((scroll, 0)), inner);
 }

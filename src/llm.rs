@@ -57,9 +57,7 @@ pub fn spawn_rewrite(tx: Sender<AppEvent>, draft: String) {
 
 fn on_path(bin: &str) -> bool {
     std::env::var_os("PATH")
-        .map(|paths| {
-            std::env::split_paths(&paths).any(|d| d.join(bin).is_file())
-        })
+        .map(|paths| std::env::split_paths(&paths).any(|d| d.join(bin).is_file()))
         .unwrap_or(false)
 }
 
@@ -111,7 +109,10 @@ fn ollama(draft: &str) -> Result<String, String> {
         .map_err(|e| e.to_string())?;
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
     if !out.status.success() {
-        return Err(format!("ollama failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
+        return Err(format!(
+            "ollama failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
     }
     let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if text.is_empty() {
@@ -143,20 +144,19 @@ fn find_gguf() -> Result<PathBuf, String> {
         walk_gguf(Path::new(root), 0, &mut found);
     }
     // newest first — most recently downloaded model wins
-    found.sort_by_key(|p| {
-        std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok())
-    });
-    found
-        .into_iter()
-        .next()
-        .ok_or_else(|| "no .gguf model found in HF/llama.cpp/LM Studio caches — set $ARRANO_LLM_GGUF".into())
+    found.sort_by_key(|p| std::cmp::Reverse(p.metadata().and_then(|m| m.modified()).ok()));
+    found.into_iter().next().ok_or_else(|| {
+        "no .gguf model found in HF/llama.cpp/LM Studio caches — set $ARRANO_LLM_GGUF".into()
+    })
 }
 
 fn walk_gguf(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > 6 {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
     for e in entries.flatten() {
         let p = e.path();
         if p.is_dir() {

@@ -29,10 +29,12 @@ arrano --org my-org     # scope both lanes to one org/owner
 arrano --eink           # monochrome mode for e-ink displays
 ```
 
-Requires `gh` (authenticated). For Claude reviews: the `claude` CLI. For the
-Linear view: `$LINEAR_API_KEY` (or the `linear` CLI). For comment humanizing:
-any local LLM — `ollama`, or llama.cpp's `llama-cli` plus a GGUF
-(auto-discovered in the HF / LM Studio caches).
+Requires `gh` (authenticated). For Claude reviews and CI analysis: the `claude`
+CLI. For the Linear view: `$LINEAR_API_KEY` (or the `linear` CLI). For comment
+humanizing: any local LLM — `ollama`, or llama.cpp's `llama-cli` plus a GGUF
+(auto-discovered in the HF / LM Studio caches). Desktop notifications use
+`notify-send` (or macOS Notification Center); clipboard actions use `wl-copy`,
+`xclip`, `xsel`, `pbcopy`, or `clip.exe`.
 
 ## Lanes & views
 
@@ -45,7 +47,12 @@ any local LLM — `ollama`, or llama.cpp's `llama-cli` plus a GGUF
 
 Lanes auto-refresh (`$ARRANO_REFRESH_SECS`, default 180, 0 disables) and show
 a "synced Xm ago" age. PR details are cached and prefetched around the
-selection, so browsing is instant.
+selection, so browsing is instant. A yellow `●` marks new PRs, updates, new
+comments/reviews, or CI that went red since you last opened the detail. New
+review requests and CI failures can also raise desktop notifications.
+
+Open PRs whose base is another PR's head form a stack: rows show `⑃ position /
+length`, and the overview shows the full bottom-to-top merge order.
 
 ## Filter & search (`/`)
 
@@ -67,19 +74,28 @@ title, author, or branch, so `ABC-123` and `#7076` just work. On enter:
 | `j` / `k`, `g` / `G` | move / scroll |
 | `ctrl-f` / `ctrl-b` | page forward / back (smooth scroll) |
 | mouse wheel | scroll the pane under the pointer |
-| `enter`, `tab`, `esc` | detail, toggle focus, back |
+| `enter`, `tab`, `esc` | detail, toggle focus, back; on a check: open its log |
 | `h` / `l` | switch detail tab |
 | `o` | open in browser (PR, check run, comment, or issue) |
-| `t` | rerun the failed jobs of the selected GitHub Actions run (checks tab; confirm first) |
+| `t` | rerun the failed jobs of the selected GitHub Actions run (confirm first) |
+| `W` | watch an in-progress run; desktop notification when it finishes |
 | `c` | comment — PR comment; diff line: queue for review; thread: reply |
 | `v` | submit review: approve / request changes / comment |
 | `m` | merge — squash / merge commit / rebase |
 | `u` | update branch from base — rebase or merge |
+| `a` | PR actions — draft/ready, close/reopen, request or re-request reviewers |
+| `y` | copy the PR URL or head branch to the system clipboard |
 | `x` / `z` | resolve thread / fold thread (comments tab) |
+| `]` / `[` | next / previous file in the diff (`}` / `{` jump hunks) |
+| `F` | pick a file in the current diff |
+| `D` | toggle full diff / changes since your last review |
+| `A` | apply the selected thread's latest suggestion in the local PR worktree |
 | `w` | create or reuse a local worktree for the PR branch |
 | `L` | jump to the PR's Linear ticket (in-app) |
-| `R` | run a Claude Code review on the diff |
-| `P` | post the finished Claude review as a PR comment |
+| `s` | update the selected Linear issue's workflow state |
+| `R` | Claude review; on checks/logs, explain the selected CI failure |
+| `P` | post the finished Claude review or CI analysis as a PR comment |
+| `f` | open the link picker for the current context |
 | `r` | refresh everything |
 | `?` | help |
 
@@ -88,8 +104,31 @@ title, author, or branch, so `ABC-123` and `#7076` just work. On enter:
 Inline diff comments (`c` on a diff line) queue locally — marked `●` in the
 diff gutter — and are submitted together by `v` as **one** review through the
 REST reviews API, so the author gets a single notification. `d` in the review
-modal discards the queue. Replies (`c` on a thread) and PR comments post
-immediately.
+modal discards the queue. Replies (`c` on a thread) and PR comments post immediately.
+
+## CI logs and incremental reviews
+
+`enter` on a GitHub Actions check loads that job's log (failed steps only for a
+failed check) into the logs tab. Logs are capped at 500 KB. `R` sends the log to
+Claude for a root-cause diagnosis; `P` can post the result. `W` watches an
+in-progress run even when lane auto-refresh is disabled, with a desktop
+notification on completion. Set `$ARRANO_NOTIFY=0` to disable all desktop
+notifications.
+
+`D` on the diff compares the PR head with the commit attached to your latest
+review. Press it again for the full diff. Inline comments still attach to the
+current head.
+
+`A` on a review thread applies its latest `suggestion` block to a local PR
+worktree. Arrano refuses stale worktrees, outdated/left-side suggestions, dirty
+target files, and unsafe paths. The edit is never committed or pushed.
+
+## Linear updates
+
+`s` lists the issue team's real workflow states and updates the issue. When your
+own PR gets a new head and its title or branch names a Linear ticket, arrano
+offers to move that ticket to the team's In Review state unless it is already
+there.
 
 ## Composer
 
@@ -138,6 +177,7 @@ reversed.
 | --- | --- |
 | `ARRANO_REPO_ROOTS` | colon-separated dirs containing local checkouts (default: `~/src:~/code:~/projects:~/dev`) |
 | `ARRANO_REFRESH_SECS` | auto-refresh cadence, 0 disables (default 180) |
+| `ARRANO_NOTIFY` | `0` disables desktop notifications (default enabled) |
 | `ARRANO_LLM_GGUF` / `ARRANO_LLM_MODEL` | model for `ctrl-r` humanize (llama.cpp path / ollama name) |
 | `LINEAR_API_KEY` | Linear GraphQL auth for the linear view |
 | `ARRANO_WORKTREE_DIR` | overrides where `w` places worktrees (default: sibling `<repo>-worktrees/`) |
